@@ -19,9 +19,11 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  Target,
   TrendingDown,
   TrendingUp,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import {
   Area,
@@ -47,7 +49,7 @@ const GITHUB_REPO_BLOB_URL =
 
 const STORAGE_KEYS = {
   GITHUB_URL: 'nse400_swing_lab_github_url_v2',
-  SNAPSHOT: 'nse400_swing_lab_snapshot_v2'
+  SNAPSHOT: 'nse400_swing_lab_snapshot_v3'
 };
 
 // ============================================================================
@@ -313,6 +315,199 @@ function computeBuySellOrderFlow({ open, high, low, close, volume, changePct, ra
   return { buyVolume, sellVolume, buyPct, sellPct, source: 'ohlcv' };
 }
 
+// Compute Money Flow Index — MFI (14) from real OHLCV history
+function computeMfi14(highs, lows, closes, volumes, period = 14) {
+  const n = Math.min(highs.length, lows.length, closes.length, volumes.length);
+  if (n < 3) return 55.0;
+  const lookback = Math.min(period, n - 1);
+  let posFlow = 0;
+  let negFlow = 0;
+  for (let i = n - lookback; i < n; i++) {
+    const tp = (highs[i] + lows[i] + closes[i]) / 3;
+    const prevTp = (highs[i - 1] + lows[i - 1] + closes[i - 1]) / 3;
+    const rawMf = tp * Math.max(0, volumes[i]);
+    if (tp > prevTp) posFlow += rawMf;
+    else if (tp < prevTp) negFlow += rawMf;
+  }
+  if (posFlow === 0 && negFlow === 0) return 50.0;
+  if (negFlow === 0) return 92.0;
+  const mfRatio = posFlow / negFlow;
+  return +(100 - 100 / (1 + mfRatio)).toFixed(1);
+}
+
+// Compute Chaikin Money Flow — CMF (20) from real OHLCV history (-1 to +1)
+function computeCmf20(highs, lows, closes, volumes, period = 20) {
+  const n = Math.min(highs.length, lows.length, closes.length, volumes.length);
+  if (n < 2) return 0;
+  const start = Math.max(0, n - period);
+  let mfvSum = 0;
+  let volSum = 0;
+  for (let i = start; i < n; i++) {
+    const range = highs[i] - lows[i];
+    const mfm = range > 0 ? (2 * closes[i] - lows[i] - highs[i]) / range : 0;
+    const v = Math.max(0, volumes[i]);
+    mfvSum += mfm * v;
+    volSum += v;
+  }
+  return volSum > 0 ? +(mfvSum / volSum).toFixed(3) : 0;
+}
+
+// Compute classic Stochastic Oscillator (14, 3) %K and %D from highs, lows, closes
+function computeStochastic14(highs, lows, closes, kPeriod = 14, dPeriod = 3) {
+  const n = Math.min(highs.length, lows.length, closes.length);
+  if (n < 3) return { k: 55.0, d: 52.0 };
+  const rawKs = [];
+  const startIdx = Math.max(0, n - (dPeriod + 2));
+  for (let i = startIdx; i < n; i++) {
+    const winStart = Math.max(0, i - kPeriod + 1);
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let j = winStart; j <= i; j++) {
+      if (highs[j] > hh) hh = highs[j];
+      if (lows[j] < ll) ll = lows[j];
+    }
+    const denom = hh - ll;
+    rawKs.push(denom > 0 ? ((closes[i] - ll) / denom) * 100 : 50);
+  }
+  const latestK = rawKs.at(-1) ?? 50;
+  const dSlice = rawKs.slice(-dPeriod);
+  const latestD = dSlice.reduce((a, b) => a + b, 0) / Math.max(1, dSlice.length);
+  return { k: +latestK.toFixed(1), d: +latestD.toFixed(1) };
+}
+
+// Resample daily history into weekly closes to compute Weekly MTF EMA(5) & EMA(10)
+function computeWeeklyEmaTrend(history, fallbackLtp) {
+  if (!Array.isArray(history) || history.length < 10) {
+    return { weeklyEma5: +(fallbackLtp * 0.99).toFixed(2), weeklyEma10: +(fallbackLtp * 0.975).toFixed(2), weeklyBullish: true };
+  }
+  const weekBuckets = new Map();
+  history.forEach((b) => {
+    const dtStr = String(b?.[0] || '');
+    const close = Number(b?.[4]);
+    if (!dtStr || !Number.isFinite(close) || close <= 0) return;
+    const dt = new Date(`${dtStr}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return;
+    // Monday-anchored week key
+    const day = dt.getUTCDay() || 7;
+    const mon = new Date(dt.getTime() - (day - 1) * 86400000);
+    const key = mon.toISOString().slice(0, 10);
+    weekBuckets.set(key, close);
+  });
+  const weeklyCloses = Array.from(weekBuckets.values());
+  if (weeklyCloses.length < 3) {
+    return { weeklyEma5: +(fallbackLtp * 0.99).toFixed(2), weeklyEma10: +(fallbackLtp * 0.975).toFixed(2), weeklyBullish: true };
+  }
+  const wEma5 = +(computeEmaArray(weeklyCloses, 5).at(-1) ?? fallbackLtp).toFixed(2);
+  const wEma10 = +(computeEmaArray(weeklyCloses, 10).at(-1) ?? fallbackLtp).toFixed(2);
+  const latest = weeklyCloses.at(-1) ?? fallbackLtp;
+  return {
+    weeklyEma5: wEma5,
+    weeklyEma10: wEma10,
+    weeklyBullish: latest >= wEma5 && wEma5 >= wEma10 * 0.995
+  };
+}
+
+// Compute MACD (12, 26, 9) fallback when raw payload omits macd fields
+function computeMacdFallback(closes) {
+  if (!closes || closes.length < 26) return { macd: 0, macdSignal: 0, macdHist: 0, macdState: 'Neutral' };
+  const ema12 = computeEmaArray(closes, 12);
+  const ema26 = computeEmaArray(closes, 26);
+  const macdLine = ema12.map((v, i) => v - ema26[i]);
+  const sigLine = computeEmaArray(macdLine, 9);
+  const macd = +(macdLine.at(-1) ?? 0).toFixed(2);
+  const macdSignal = +(sigLine.at(-1) ?? 0).toFixed(2);
+  const macdHist = +(macd - macdSignal).toFixed(2);
+  const macdState = macd > macdSignal ? 'Bullish' : macd < macdSignal ? 'Bearish' : 'Neutral';
+  return { macd, macdSignal, macdHist, macdState };
+}
+
+// 6-Pillar MTF Continuation Scoring Engine (EMAs, RSI, MACD, Stochastic, Money Flow, Gainer/Volume)
+function evaluateMtfContinuation(stock) {
+  // 1. EMAs & Multi-Timeframe (Daily 21E/10V/36E/50E + Weekly MTF)
+  const dailyEmaBull =
+    stock.ltp > stock.ema21 &&
+    stock.ltp > stock.vwma10 &&
+    stock.ltp > stock.ema36 &&
+    (stock.ema21 >= stock.ema36 * 0.995 || stock.ltp > stock.ema50);
+  const weeklyBull = Boolean(stock.weeklyBullish);
+  const emaOk = dailyEmaBull && (weeklyBull || stock.ltp > stock.ema50);
+
+  // 2. RSI (14) bullish continuation momentum zone (52 - 80)
+  const rsiOk = stock.rsi14 >= 52 && stock.rsi14 <= 80;
+
+  // 3. MACD (12, 26, 9) bullish cross / positive histogram
+  const macdOk =
+    stock.macdHist > 0 ||
+    stock.macd > stock.macdSignal ||
+    String(stock.macdState || '').toLowerCase().includes('bull');
+
+  // 4. Stochastic (14,3) & Stoch RSI bullish alignment
+  const stochOk =
+    (stock.stochK >= stock.stochD && stock.stochK >= 45) ||
+    (stock.stochRsiK >= stock.stochRsiD && stock.stochRsiK >= 40);
+
+  // 5. Money Flow — MFI (14), CMF (20) & Buy Order-Flow %
+  const moneyFlowOk =
+    stock.mfi14 >= 52 ||
+    (stock.cmf20 > 0.02 && stock.buyPct >= 52);
+
+  // 6. Gainer Momentum & Volume Participation
+  const gainerVolOk =
+    stock.changePct > 0 && (stock.rvol >= 0.85 || stock.ret1w > 0 || stock.buyPct >= 55);
+
+  const pillars = {
+    emaOk,
+    weeklyBull,
+    rsiOk,
+    macdOk,
+    stochOk,
+    moneyFlowOk,
+    gainerVolOk
+  };
+
+  const score = [emaOk, rsiOk, macdOk, stochOk, moneyFlowOk, gainerVolOk].filter(Boolean).length;
+
+  // Weighted continuation probability (35% - 96%)
+  let prob = 36;
+  if (dailyEmaBull) prob += 13;
+  else if (stock.ltp > stock.ema21) prob += 6;
+  if (weeklyBull) prob += 6;
+  if (rsiOk) prob += 10;
+  else if (stock.rsi14 >= 45 && stock.rsi14 < 52) prob += 4;
+  if (macdOk) prob += 10;
+  if (stochOk) prob += 8;
+  if (moneyFlowOk) prob += 10;
+  if (gainerVolOk) prob += 7;
+  if (stock.changePct >= 1.5) prob += 3;
+  if (stock.mfi14 >= 60 && stock.cmf20 > 0.05) prob += 2;
+  if (stock.rsi14 > 84) prob -= 5; // Overextended caution
+
+  const continuationProb = Math.min(96, Math.max(35, Math.round(prob)));
+  const rating =
+    score >= 5 && continuationProb >= 78
+      ? 'STRONG CONTINUATION'
+      : score >= 4 && continuationProb >= 66
+      ? 'HIGH PROBABILITY'
+      : 'MODERATE / WATCH';
+
+  // Composite rank score prioritizing genuine gainers + high continuation probability + confluence
+  const rankScore =
+    continuationProb * 1.45 +
+    score * 6.5 +
+    Math.min(10, Math.max(-4, stock.changePct)) * 3.2 +
+    Math.min(8, Math.max(-3, stock.ret1w || 0)) * 0.8 +
+    (stock.mfi14 - 50) * 0.25 +
+    (stock.rvol - 1) * 3.5;
+
+  return {
+    pillars,
+    score,
+    continuationProb,
+    rating,
+    rankScore: +rankScore.toFixed(2)
+  };
+}
+
 function formatShortDate(isoDate) {
   if (!isoDate) return '';
   const parts = String(isoDate).split('-');
@@ -340,7 +535,9 @@ function transformGitHubMarketData(payload) {
     const ref = UNIVERSE_META_MAP[rawSym];
     const history = Array.isArray(item.history) ? item.history : [];
 
-    // Extract daily OHLCV arrays from history: [date, open, high, low, close, volume, ema20, ema50, vwap, supertrend, ..., vwma10]
+    // Extract daily OHLCV arrays from history: [date, open, high, low, close, volume, ema20, ema50, vwap, supertrend, ..., vwma10, stochK, stochD]
+    const highs = history.map((b) => Number(b?.[2])).filter((v) => Number.isFinite(v) && v > 0);
+    const lows = history.map((b) => Number(b?.[3])).filter((v) => Number.isFinite(v) && v > 0);
     const closes = history.map((b) => Number(b?.[4])).filter((v) => Number.isFinite(v) && v > 0);
     const vols = history.map((b) => Math.max(0, Number(b?.[5]) || 0));
 
@@ -359,6 +556,18 @@ function transformGitHubMarketData(payload) {
         : prevBar && Number(prevBar[4]) > 0
         ? +(((ltp - Number(prevBar[4])) / Number(prevBar[4])) * 100).toFixed(2)
         : 0;
+    const ret1w =
+      item.ret1w !== undefined && item.ret1w !== null
+        ? +Number(item.ret1w).toFixed(2)
+        : closes.length >= 6
+        ? +(((ltp - closes[closes.length - 6]) / Math.max(0.01, closes[closes.length - 6])) * 100).toFixed(2)
+        : changePct;
+    const ret1m =
+      item.ret1m !== undefined && item.ret1m !== null
+        ? +Number(item.ret1m).toFixed(2)
+        : closes.length >= 22
+        ? +(((ltp - closes[closes.length - 22]) / Math.max(0.01, closes[closes.length - 22])) * 100).toFixed(2)
+        : ret1w;
     const prevClose =
       prevBar && Number(prevBar[4]) > 0
         ? +Number(prevBar[4]).toFixed(2)
@@ -392,6 +601,38 @@ function transformGitHubMarketData(payload) {
     const atrValue = +(Number(item.atr) || (ltp * (Number(item.atrPct) || 2.4)) / 100).toFixed(2);
     const atrPct = +(Number(item.atrPct) || (ltp > 0 ? (atrValue / ltp) * 100 : 2.4)).toFixed(2);
     const rsi14 = +(Number(item.rsi ?? item.rsi14 ?? 50)).toFixed(1);
+
+    // MACD (12, 26, 9) — prefer live market_data.json values, fallback to computed closes
+    const macdCalc = computeMacdFallback(closes);
+    const macd = item.macd !== undefined && item.macd !== null ? +Number(item.macd).toFixed(2) : macdCalc.macd;
+    const macdSignal =
+      item.macdSignal !== undefined && item.macdSignal !== null ? +Number(item.macdSignal).toFixed(2) : macdCalc.macdSignal;
+    const macdHist =
+      item.macdHist !== undefined && item.macdHist !== null ? +Number(item.macdHist).toFixed(2) : +(macd - macdSignal).toFixed(2);
+    const macdState = item.macdState || (macdHist > 0 ? 'Bullish' : macdHist < 0 ? 'Bearish' : 'Neutral');
+
+    // Stochastic Oscillator (14, 3) & Stochastic RSI (%K / %D)
+    const stoch14 = computeStochastic14(highs, lows, closes);
+    const stochRsiK =
+      item.stochRsiK !== undefined && item.stochRsiK !== null
+        ? +Number(item.stochRsiK).toFixed(1)
+        : latestBar && Number.isFinite(Number(latestBar[14]))
+        ? +Number(latestBar[14]).toFixed(1)
+        : stoch14.k;
+    const stochRsiD =
+      item.stochRsiD !== undefined && item.stochRsiD !== null
+        ? +Number(item.stochRsiD).toFixed(1)
+        : latestBar && Number.isFinite(Number(latestBar[15]))
+        ? +Number(latestBar[15]).toFixed(1)
+        : stoch14.d;
+    const stochState =
+      item.stochRsiState ||
+      (stoch14.k >= stoch14.d ? 'Bullish' : 'Bearish');
+
+    // Money Flow Index MFI(14), Chaikin Money Flow CMF(20) & Weekly MTF EMA trend
+    const mfi14 = computeMfi14(highs, lows, closes, vols, 14);
+    const cmf20 = computeCmf20(highs, lows, closes, vols, 20);
+    const weeklyMtf = computeWeeklyEmaTrend(history, ltp);
 
     // Cumulative Buy / Sell Volume & % Buyers vs % Sellers till update time
     const orderFlow = computeBuySellOrderFlow({
@@ -465,6 +706,8 @@ function transformGitHubMarketData(payload) {
       orbHigh,
       orbLow,
       changePct,
+      ret1w,
+      ret1m,
       volumeToday,
       avgVolume20D,
       rvol,
@@ -476,6 +719,20 @@ function transformGitHubMarketData(payload) {
       atrValue,
       atrPct,
       rsi14,
+      macd,
+      macdSignal,
+      macdHist,
+      macdState,
+      stochK: stoch14.k,
+      stochD: stoch14.d,
+      stochRsiK,
+      stochRsiD,
+      stochState,
+      mfi14,
+      cmf20,
+      weeklyEma5: weeklyMtf.weeklyEma5,
+      weeklyEma10: weeklyMtf.weeklyEma10,
+      weeklyBullish: weeklyMtf.weeklyBullish,
       ema20,
       ema21,
       vwma10,
@@ -609,6 +866,8 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
     orbHigh,
     orbLow,
     changePct,
+    ret1w: +(changePct * 1.6).toFixed(2),
+    ret1m: +(changePct * 3.1).toFixed(2),
     volumeToday,
     avgVolume20D,
     rvol,
@@ -620,6 +879,20 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
     atrValue,
     atrPct,
     rsi14,
+    macd: isIdealSwing ? +(ltp * 0.008).toFixed(2) : +(-ltp * 0.003).toFixed(2),
+    macdSignal: isIdealSwing ? +(ltp * 0.005).toFixed(2) : +(ltp * 0.001).toFixed(2),
+    macdHist: isIdealSwing ? +(ltp * 0.003).toFixed(2) : +(-ltp * 0.004).toFixed(2),
+    macdState: isIdealSwing ? 'Bullish' : 'Bearish',
+    stochK: isIdealSwing ? 72.4 : 38.2,
+    stochD: isIdealSwing ? 64.1 : 44.5,
+    stochRsiK: isIdealSwing ? 76.0 : 34.0,
+    stochRsiD: isIdealSwing ? 62.5 : 46.0,
+    stochState: isIdealSwing ? 'Bullish' : 'Bearish',
+    mfi14: isIdealSwing ? +(58 + (idx % 18)).toFixed(1) : 41.2,
+    cmf20: isIdealSwing ? 0.14 : -0.06,
+    weeklyEma5: +(ltp * 0.985).toFixed(2),
+    weeklyEma10: +(ltp * 0.965).toFixed(2),
+    weeklyBullish: isIdealSwing,
     ema20,
     ema21,
     vwma10,
@@ -827,6 +1100,14 @@ export default function App() {
   const [sectorStockSortKey, setSectorStockSortKey] = useState('changePct');
   const [sectorStockSortDir, setSectorStockSortDir] = useState('desc');
 
+  // Page 4: Top 20 MTF Continuation Gainers State
+  const [mtfGainersOnly, setMtfGainersOnly] = useState(true);
+  const [mtfMinScore, setMtfMinScore] = useState(0); // 0 = All Top 20, 4 = 4/6+, 5 = 5/6+
+  const [mtfSectorFilter, setMtfSectorFilter] = useState('ALL');
+  const [mtfSearch, setMtfSearch] = useState('');
+  const [mtfSortBy, setMtfSortBy] = useState('rankScore');
+  const [mtfLeverage, setMtfLeverage] = useState(3); // 1x, 2x, 3x, 4x MTF Margin Leverage
+
   // Active Stock for Full Daily Swing Analysis
   const [selectedSymbol, setSelectedSymbol] = useState('SBIN');
 
@@ -982,6 +1263,7 @@ export default function App() {
       const score = Object.values(rules).filter(Boolean).length;
       const isQualified = score === 9;
       const analysis = generateFullSwingAnalysis(stock);
+      const mtf = evaluateMtfContinuation(stock);
 
       return {
         ...stock,
@@ -992,6 +1274,7 @@ export default function App() {
         score,
         isQualified,
         analysis,
+        mtf,
         tvDailyUrl: `https://www.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(stock.symbol)}&interval=D`
       };
     });
@@ -1105,6 +1388,133 @@ export default function App() {
     () => evaluatedStocks.find((s) => s.symbol === selectedSymbol) || evaluatedStocks[0],
     [evaluatedStocks, selectedSymbol]
   );
+
+  // Page 4: Top 20 MTF Continuation Gainers (simultaneously refreshed with main board)
+  const top20MtfGainers = useMemo(() => {
+    const basePool = evaluatedStocks.filter((s) => {
+      if (mtfSectorFilter !== 'ALL' && s.sector !== mtfSectorFilter) return false;
+      if (mtfMinScore > 0 && s.mtf.score < mtfMinScore) return false;
+      if (mtfSearch.trim()) {
+        const q = mtfSearch.trim().toUpperCase();
+        if (!s.symbol.includes(q) && !s.name.toUpperCase().includes(q) && !s.sector.toUpperCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const gainersPool = mtfGainersOnly ? basePool.filter((s) => s.changePct > 0) : basePool;
+    // If strict gainers filter returns fewer than 20 stocks on a broad red day, backfill cleanly only if user didn't filter
+    const workingPool =
+      gainersPool.length > 0
+        ? gainersPool
+        : mtfGainersOnly && !mtfSearch.trim() && mtfSectorFilter === 'ALL' && mtfMinScore === 0
+        ? basePool
+        : gainersPool;
+
+    // Select Top 20 by composite MTF continuation & gainer rankScore first, then apply user's chosen display sort
+    const top20 = workingPool
+      .toSorted((a, b) => b.mtf.rankScore - a.mtf.rankScore || b.changePct - a.changePct)
+      .slice(0, 20);
+
+    return top20.toSorted((a, b) => {
+      if (mtfSortBy === 'continuationProb') return b.mtf.continuationProb - a.mtf.continuationProb || b.changePct - a.changePct;
+      if (mtfSortBy === 'changePct') return b.changePct - a.changePct;
+      if (mtfSortBy === 'mtfScore') return b.mtf.score - a.mtf.score || b.mtf.continuationProb - a.mtf.continuationProb;
+      if (mtfSortBy === 'mfi14') return b.mfi14 - a.mfi14;
+      if (mtfSortBy === 'rsi14') return b.rsi14 - a.rsi14;
+      if (mtfSortBy === 'macdHist') return b.macdHist - a.macdHist;
+      if (mtfSortBy === 'buyPct') return b.buyPct - a.buyPct;
+      return b.mtf.rankScore - a.mtf.rankScore || b.changePct - a.changePct;
+    });
+  }, [evaluatedStocks, mtfGainersOnly, mtfMinScore, mtfSectorFilter, mtfSearch, mtfSortBy]);
+
+  const mtfSummary = useMemo(() => {
+    const count = top20MtfGainers.length;
+    if (count === 0) {
+      return { count: 0, avgGain: 0, avgRet1w: 0, avgProb: 0, strongCount: 0, fullConfluence: 0, avgMfi: 0, avgBuyPct: 0 };
+    }
+    const avgGain = +(top20MtfGainers.reduce((acc, s) => acc + s.changePct, 0) / count).toFixed(2);
+    const avgRet1w = +(top20MtfGainers.reduce((acc, s) => acc + (s.ret1w || 0), 0) / count).toFixed(2);
+    const avgProb = Math.round(top20MtfGainers.reduce((acc, s) => acc + s.mtf.continuationProb, 0) / count);
+    const strongCount = top20MtfGainers.filter((s) => s.mtf.score >= 5).length;
+    const fullConfluence = top20MtfGainers.filter((s) => s.mtf.score === 6).length;
+    const avgMfi = +(top20MtfGainers.reduce((acc, s) => acc + (s.mfi14 || 50), 0) / count).toFixed(1);
+    const avgBuyPct = +(top20MtfGainers.reduce((acc, s) => acc + (s.buyPct || 50), 0) / count).toFixed(1);
+    return { count, avgGain, avgRet1w, avgProb, strongCount, fullConfluence, avgMfi, avgBuyPct };
+  }, [top20MtfGainers]);
+
+  const handleExportMtfCsv = () => {
+    const headers = [
+      'Rank',
+      'Symbol',
+      'Sector',
+      'Cap Tier',
+      'LTP',
+      '1D Gain %',
+      '1W Return %',
+      'MTF Score',
+      'Continuation Prob %',
+      'MTF Rating',
+      '21 EMA',
+      '10D VWMA',
+      '36 EMA',
+      'Weekly MTF',
+      'RSI(14)',
+      'MACD',
+      'MACD Signal',
+      'MACD Hist',
+      'Stoch %K',
+      'Stoch %D',
+      'StochRSI %K',
+      'MFI(14)',
+      'CMF(20)',
+      'Buyers %',
+      'Entry',
+      'Stop Loss',
+      'Target 1',
+      `T1 RoM (${mtfLeverage}x MTF %)`,
+      'TradingView Daily'
+    ];
+    const rows = top20MtfGainers.map((s, idx) => [
+      idx + 1,
+      s.symbol,
+      s.sector,
+      s.capTier,
+      s.ltp,
+      s.changePct,
+      s.ret1w,
+      `${s.mtf.score}/6`,
+      `${s.mtf.continuationProb}%`,
+      `"${s.mtf.rating}"`,
+      s.ema21,
+      s.vwma10,
+      s.ema36,
+      s.weeklyBullish ? 'Bullish' : 'Neutral',
+      s.rsi14,
+      s.macd,
+      s.macdSignal,
+      s.macdHist,
+      s.stochK,
+      s.stochD,
+      s.stochRsiK,
+      s.mfi14,
+      s.cmf20,
+      `${s.buyPct}%`,
+      s.analysis.entryPrice,
+      s.analysis.stopLoss,
+      s.analysis.target1,
+      `+${(s.analysis.target1Pct * mtfLeverage).toFixed(1)}%`,
+      s.tvDailyUrl
+    ]);
+    const csv = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const link = document.createElement('a');
+    link.href = encodeURI(csv);
+    link.download = `nse400_top20_mtf_gainers_${istClock.replace(/:/g, '-') || 'daily'}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
 
   // CSV Export (includes 21 EMA, 10D VWMA, 36 EMA, Total Volume, Buy/Sell Volume, % Buyers/Sellers)
   const handleExportCsv = () => {
@@ -1377,6 +1787,26 @@ export default function App() {
             >
               <Layers className="w-3.5 h-3.5" />
               <span>3. Sector Swing Momentum</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('mtf_gainers')}
+              className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                activeTab === 'mtf_gainers'
+                  ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/25'
+                  : 'bg-slate-900 text-slate-300 hover:text-white border border-cyan-500/35'
+              }`}
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>4. Top 20 MTF Gainers</span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                  activeTab === 'mtf_gainers' ? 'bg-slate-950/20 text-slate-950' : 'bg-cyan-500/20 text-cyan-300'
+                }`}
+              >
+                {mtfSummary.count}
+              </span>
             </button>
           </nav>
 
@@ -2353,6 +2783,515 @@ export default function App() {
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================
+            TAB 4: TOP 20 MTF GAINERS — HIGH-PROBABILITY TREND CONTINUATION
+           ======================================================================== */}
+        {activeTab === 'mtf_gainers' && (
+          <div className="space-y-4">
+            {/* Header & KPI Summary Strip */}
+            <div className="bg-slate-900 border border-cyan-500/30 rounded-xl p-4 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 mb-1.5">
+                    <Zap className="w-3 h-3" />
+                    MTF TREND CONTINUATION ENGINE • SYNCHRONIZED LIVE WITH MAIN BOARD
+                  </div>
+                  <h2 className="text-base sm:text-lg font-bold text-white">
+                    Top 20 Gainers — High-Probability MTF Rising Trend Continuation
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Ranked by 6-pillar confluence across <strong className="text-slate-200">EMAs (21E / 10D VWMA / 36E / Weekly MTF)</strong>,{' '}
+                    <strong className="text-sky-300">RSI (14)</strong>,{' '}
+                    <strong className="text-indigo-300">MACD (12,26,9)</strong>,{' '}
+                    <strong className="text-purple-300">Stochastic (14,3) &amp; StochRSI</strong>,{' '}
+                    <strong className="text-emerald-300">Money Flow (MFI 14 / CMF 20 / Buy %)</strong> &amp; Volume Expansion.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* MTF Leverage Selector */}
+                  <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-1 text-xs">
+                    <span className="text-[10px] uppercase font-bold text-slate-400 px-1.5">MTF Leverage:</span>
+                    {[1, 2, 3, 4].map((lev) => (
+                      <button
+                        key={lev}
+                        type="button"
+                        onClick={() => setMtfLeverage(lev)}
+                        className={`px-2 py-1 rounded font-mono text-[11px] font-bold transition-colors ${
+                          mtfLeverage === lev
+                            ? 'bg-cyan-500 text-slate-950'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {lev}x
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleExportMtfCsv}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Export Top 20 CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 5 Summary KPI Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                <div className="p-3 rounded-lg bg-slate-950 border border-emerald-500/30">
+                  <div className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">
+                    Top {mtfSummary.count} Avg Gain
+                  </div>
+                  <div className="text-xl font-extrabold font-mono text-emerald-300 mt-1">
+                    {mtfSummary.avgGain >= 0 ? '+' : ''}
+                    {mtfSummary.avgGain}%
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                    1W Avg: {mtfSummary.avgRet1w >= 0 ? '+' : ''}
+                    {mtfSummary.avgRet1w}%
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-cyan-500/30">
+                  <div className="text-[10px] uppercase tracking-wider text-cyan-400 font-semibold">
+                    Avg Continuation Prob.
+                  </div>
+                  <div className="text-xl font-extrabold font-mono text-cyan-300 mt-1">
+                    {mtfSummary.avgProb}%
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    {mtfSummary.strongCount} Strong (≥5/6) • {mtfSummary.fullConfluence} Full 6/6
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-indigo-500/30">
+                  <div className="text-[10px] uppercase tracking-wider text-indigo-400 font-semibold">
+                    Avg Money Flow — MFI(14)
+                  </div>
+                  <div className="text-xl font-extrabold font-mono text-white mt-1">
+                    {mtfSummary.avgMfi}
+                  </div>
+                  <div className="text-[11px] text-emerald-300/90 font-mono mt-0.5">
+                    Avg Buyers Flow: {mtfSummary.avgBuyPct}%
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-amber-500/30">
+                  <div className="text-[10px] uppercase tracking-wider text-amber-400 font-semibold">
+                    MTF Buying Power ({mtfLeverage}x)
+                  </div>
+                  <div className="text-xl font-extrabold font-mono text-amber-300 mt-1">
+                    ₹{formatINR(100000 * mtfLeverage, 0).replace(/\.00$/, '')}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Per ₹1,00,000 margin • T1 RoM scaled {mtfLeverage}x
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    Live Data Timestamp
+                  </div>
+                  <div className="text-xs font-bold font-mono text-white mt-1.5 leading-snug">
+                    {githubMeta?.fetchedAt || `${feedInfo.lastUpdated || istClock} IST`}
+                  </div>
+                  <div className="text-[10px] text-emerald-400 mt-1">
+                    Synced #{syncCount} • {evaluatedStocks.length} NSE Stocks Scanned
+                  </div>
+                </div>
+              </div>
+
+              {/* Filters & Sort Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMtfGainersOnly((v) => !v)}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                      mtfGainersOnly
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-slate-950 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    <TrendingUp className="w-3.5 h-3.5" />
+                    <span>{mtfGainersOnly ? 'Gainers Only (>0%)' : 'All Trend Leaders'}</span>
+                  </button>
+
+                  <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-xs">
+                    {[
+                      { val: 0, label: 'All Top 20' },
+                      { val: 4, label: '4/6+ MTF' },
+                      { val: 5, label: '5/6+ Strong' },
+                      { val: 6, label: '6/6 Perfect' }
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        onClick={() => setMtfMinScore(opt.val)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                          mtfMinScore === opt.val
+                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={mtfSearch}
+                      onChange={(e) => setMtfSearch(e.target.value)}
+                      placeholder="Filter symbol / sector..."
+                      className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-44"
+                    />
+                  </div>
+
+                  <select
+                    value={mtfSectorFilter}
+                    onChange={(e) => setMtfSectorFilter(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value="ALL">All Sectors</option>
+                    {uniqueSectors.map((sec) => (
+                      <option key={sec} value={sec}>
+                        {sec}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="text-slate-400">Sort Top 20 By:</span>
+                  <select
+                    value={mtfSortBy}
+                    onChange={(e) => setMtfSortBy(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value="rankScore">Composite MTF Rank</option>
+                    <option value="continuationProb">Continuation Probability %</option>
+                    <option value="changePct">1D Gain % (High → Low)</option>
+                    <option value="mtfScore">MTF Pillar Score (6/6)</option>
+                    <option value="mfi14">Money Flow Index MFI(14)</option>
+                    <option value="rsi14">RSI (14)</option>
+                    <option value="macdHist">MACD Histogram</option>
+                    <option value="buyPct">Buyers % Flow</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* TOP 20 MTF GAINERS TABLE */}
+            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-950 border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+                      <th className="py-3 px-3"># / Stock &amp; MTF Fit</th>
+                      <th className="py-3 px-3 text-right">LTP / 1D &amp; 1W Gain</th>
+                      <th className="py-3 px-3 text-right">MTF EMAs (21E / 10V / 36E / Wk)</th>
+                      <th className="py-3 px-3 text-right">RSI (14)</th>
+                      <th className="py-3 px-3 text-right">MACD (12,26,9)</th>
+                      <th className="py-3 px-3 text-right">Stochastic (%K / %D)</th>
+                      <th className="py-3 px-3 text-right">Money Flow (MFI / CMF / Buy%)</th>
+                      <th className="py-3 px-3 text-right">MTF Plan ({mtfLeverage}x RoM)</th>
+                      <th className="py-3 px-3 text-center">Continuation Prob</th>
+                      <th className="py-3 px-3 text-center">Report &amp; TV</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 text-xs">
+                    {top20MtfGainers.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-10 text-center text-slate-400">
+                          No stocks match the selected MTF filter thresholds.{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMtfMinScore(0);
+                              setMtfSectorFilter('ALL');
+                              setMtfSearch('');
+                              setMtfGainersOnly(false);
+                            }}
+                            className="text-cyan-400 underline font-semibold"
+                          >
+                            Reset MTF Filters
+                          </button>
+                        </td>
+                      </tr>
+                    ) : (
+                      top20MtfGainers.map((stock, idx) => {
+                        const { mtf } = stock;
+                        const romT1Pct = (stock.analysis.target1Pct * mtfLeverage).toFixed(1);
+                        const pillarBadges = [
+                          { key: 'EMA', ok: mtf.pillars.emaOk },
+                          { key: 'RSI', ok: mtf.pillars.rsiOk },
+                          { key: 'MACD', ok: mtf.pillars.macdOk },
+                          { key: 'STOCH', ok: mtf.pillars.stochOk },
+                          { key: 'MFI', ok: mtf.pillars.moneyFlowOk },
+                          { key: 'VOL', ok: mtf.pillars.gainerVolOk }
+                        ];
+
+                        return (
+                          <tr
+                            key={stock.symbol}
+                            onClick={() => {
+                              setSelectedSymbol(stock.symbol);
+                              setActiveTab('analyzer');
+                            }}
+                            className={`cursor-pointer transition-colors hover:bg-slate-800/60 ${
+                              mtf.score >= 5 ? 'bg-cyan-950/15' : ''
+                            }`}
+                          >
+                            {/* Rank + Symbol + 6-Pillar Audit Pills */}
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`w-6 h-6 rounded-lg font-mono text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
+                                    idx < 3
+                                      ? 'bg-cyan-500 text-slate-950'
+                                      : idx < 10
+                                      ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                                      : 'bg-slate-800 text-slate-300'
+                                  }`}
+                                >
+                                  {idx + 1}
+                                </span>
+                                <div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-bold text-white text-sm">{stock.symbol}</span>
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold ${
+                                        mtf.score === 6
+                                          ? 'bg-emerald-500 text-slate-950'
+                                          : mtf.score === 5
+                                          ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-500/40'
+                                          : 'bg-slate-800 text-slate-300'
+                                      }`}
+                                    >
+                                      {mtf.score}/6
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {stock.capTier} • {stock.sector}
+                                  </div>
+                                  <div className="flex items-center gap-1 mt-1">
+                                    {pillarBadges.map((p) => (
+                                      <span
+                                        key={p.key}
+                                        className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold ${
+                                          p.ok
+                                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                            : 'bg-slate-800/80 text-slate-500'
+                                        }`}
+                                      >
+                                        {p.key}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* LTP / 1D & 1W Gain % */}
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <div className="font-bold text-white">₹{formatINR(stock.ltp)}</div>
+                              <div
+                                className={`text-[11px] font-bold ${
+                                  stock.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                1D: {stock.changePct >= 0 ? '+' : ''}
+                                {stock.changePct}%
+                              </div>
+                              <div
+                                className={`text-[10px] ${
+                                  (stock.ret1w || 0) >= 0 ? 'text-cyan-300' : 'text-rose-300/80'
+                                }`}
+                              >
+                                1W: {(stock.ret1w || 0) >= 0 ? '+' : ''}
+                                {stock.ret1w || 0}%
+                              </div>
+                            </td>
+
+                            {/* MTF EMAs (Daily 21E / 10V / 36E + Weekly MTF) */}
+                            <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap space-y-0.5">
+                              <div className={`text-[11px] font-semibold ${stock.ltp > stock.ema21 ? 'text-sky-300' : 'text-rose-300'}`}>
+                                21E: ₹{formatINR(stock.ema21)} ({stock.ema21DiffPct >= 0 ? '+' : ''}
+                                {stock.ema21DiffPct}%)
+                              </div>
+                              <div className={`text-[11px] ${stock.ltp > stock.vwma10 ? 'text-amber-300' : 'text-rose-300/80'}`}>
+                                10V: ₹{formatINR(stock.vwma10)} • 36E: ₹{formatINR(stock.ema36)}
+                              </div>
+                              <div>
+                                <span
+                                  className={`inline-block px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                    stock.weeklyBullish
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-slate-800 text-slate-400'
+                                  }`}
+                                >
+                                  {stock.weeklyBullish ? 'D+W MTF BULL' : 'DAILY ONLY'} • W5E ₹{formatINR(stock.weeklyEma5, 0).replace(/\.00$/, '')}
+                                </span>
+                              </div>
+                            </td>
+
+                            {/* RSI (14) */}
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold ${
+                                  mtf.pillars.rsiOk
+                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                                    : stock.rsi14 > 80
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                              >
+                                {stock.rsi14}
+                              </span>
+                              <div className="text-[10px] text-slate-400 mt-1 font-sans">
+                                {stock.rsi14 >= 60 && stock.rsi14 <= 80
+                                  ? 'Strong Trend'
+                                  : stock.rsi14 > 80
+                                  ? 'Overbought'
+                                  : stock.rsi14 >= 52
+                                  ? 'Bullish Zone'
+                                  : 'Neutral'}
+                              </div>
+                            </td>
+
+                            {/* MACD (12, 26, 9) */}
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <div className={mtf.pillars.macdOk ? 'text-emerald-300 font-bold' : 'text-rose-300'}>
+                                {stock.macd >= 0 ? '+' : ''}
+                                {stock.macd}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Sig {stock.macdSignal >= 0 ? '+' : ''}
+                                {stock.macdSignal}
+                              </div>
+                              <div
+                                className={`text-[10px] font-bold ${
+                                  stock.macdHist >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                Hist {stock.macdHist >= 0 ? '+' : ''}
+                                {stock.macdHist} ({mtf.pillars.macdOk ? 'Bull' : 'Bear'})
+                              </div>
+                            </td>
+
+                            {/* Stochastic (14,3) & StochRSI */}
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <div className={mtf.pillars.stochOk ? 'text-purple-300 font-bold' : 'text-slate-400'}>
+                                %K {stock.stochK} / %D {stock.stochD}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                SRSI {stock.stochRsiK} / {stock.stochRsiD}
+                              </div>
+                              <div
+                                className={`text-[10px] font-sans font-semibold ${
+                                  mtf.pillars.stochOk ? 'text-emerald-400' : 'text-slate-500'
+                                }`}
+                              >
+                                {mtf.pillars.stochOk ? 'Bullish Cross' : 'Neutral / Weak'}
+                              </div>
+                            </td>
+
+                            {/* Money Flow (MFI 14, CMF 20, Buy %) */}
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <div className={stock.mfi14 >= 55 ? 'text-emerald-300 font-bold' : 'text-slate-300'}>
+                                MFI(14): {stock.mfi14}
+                              </div>
+                              <div className={`text-[10px] ${stock.cmf20 >= 0 ? 'text-cyan-300' : 'text-rose-400'}`}>
+                                CMF(20): {stock.cmf20 >= 0 ? '+' : ''}
+                                {stock.cmf20.toFixed(2)}
+                              </div>
+                              <div className="text-[10px] text-emerald-400/90 font-semibold">
+                                {stock.buyPct}% Buy • {stock.rvol}x RVOL
+                              </div>
+                            </td>
+
+                            {/* MTF Entry / SL / T1 & Leverage Return on Margin */}
+                            <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                              <div className="text-sky-300 font-bold text-[11px]">
+                                E: ₹{formatINR(stock.analysis.entryPrice)}
+                              </div>
+                              <div className="text-rose-400 text-[10px]">
+                                SL: ₹{formatINR(stock.analysis.stopLoss)} (-{stock.analysis.riskPct}%)
+                              </div>
+                              <div className="text-emerald-400 text-[10px] font-bold">
+                                T1: ₹{formatINR(stock.analysis.target1)} (+{romT1Pct}% @{mtfLeverage}x)
+                              </div>
+                            </td>
+
+                            {/* Continuation Probability % */}
+                            <td className="py-3 px-3 text-center whitespace-nowrap">
+                              <div
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono font-extrabold text-xs border ${
+                                  mtf.continuationProb >= 80
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : mtf.continuationProb >= 68
+                                    ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35'
+                                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                                }`}
+                              >
+                                <Target className="w-3 h-3" />
+                                <span>{mtf.continuationProb}%</span>
+                              </div>
+                              <div
+                                className={`text-[9px] font-bold mt-1 tracking-wide ${
+                                  mtf.rating === 'STRONG CONTINUATION'
+                                    ? 'text-emerald-400'
+                                    : mtf.rating === 'HIGH PROBABILITY'
+                                    ? 'text-cyan-300'
+                                    : 'text-slate-400'
+                                }`}
+                              >
+                                {mtf.rating}
+                              </div>
+                            </td>
+
+                            {/* Report & TradingView */}
+                            <td className="py-3 px-3 text-center" onClick={(e) => e.stopPropagation()}>
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedSymbol(stock.symbol);
+                                    setActiveTab('analyzer');
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition-colors"
+                                >
+                                  Report
+                                </button>
+                                <a
+                                  href={stock.tvDailyUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`Open ${stock.symbol} Daily Chart on TradingView`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold transition-colors"
+                                >
+                                  <span>TV</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

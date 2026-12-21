@@ -42,14 +42,17 @@ import {
 // ============================================================================
 const DEFAULT_GITHUB_DATA_URL =
   'https://raw.githubusercontent.com/arvinarora-ops/nse-alphadesk/main/market_data.json';
+const GITHUB_API_DATA_URL =
+  'https://api.github.com/repos/arvinarora-ops/nse-alphadesk/contents/market_data.json?ref=main';
 const GITHUB_PAGES_DATA_URL =
   'https://arvinarora-ops.github.io/nse-alphadesk/market_data.json';
 const GITHUB_REPO_BLOB_URL =
   'https://github.com/arvinarora-ops/nse-alphadesk/blob/main/market_data.json';
+const TRADINGVIEW_SCAN_URL = 'https://scanner.tradingview.com/india/scan';
 
 const STORAGE_KEYS = {
   GITHUB_URL: 'nse400_swing_lab_github_url_v2',
-  SNAPSHOT: 'nse400_swing_lab_snapshot_v3'
+  SNAPSHOT: 'nse400_swing_lab_snapshot_v4'
 };
 
 // ============================================================================
@@ -243,13 +246,13 @@ function appendCacheBuster(rawUrl) {
   }
 }
 
-function fetchWithTimeout(url, ms = 12000) {
+function fetchWithTimeout(url, ms = 12000, options = {}) {
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return fetch(url, { signal: AbortSignal.timeout(ms), cache: 'no-store' });
+    return fetch(url, { ...options, signal: AbortSignal.timeout(ms), cache: 'no-store' });
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
-  return fetch(url, { signal: controller.signal, cache: 'no-store' }).finally(() =>
+  return fetch(url, { ...options, signal: controller.signal, cache: 'no-store' }).finally(() =>
     clearTimeout(timer)
   );
 }
@@ -757,6 +760,252 @@ function transformGitHubMarketData(payload) {
 }
 
 // ============================================================================
+// REAL-TIME LIVE NSE INTRADAY / LATEST QUOTE OVERLAY (CORS-DIRECT BATCH)
+// ============================================================================
+const TV_LIVE_COLUMNS = [
+  'close',
+  'change',
+  'open',
+  'high',
+  'low',
+  'volume',
+  'average_volume_30d_calc',
+  'relative_volume_10d_calc',
+  'ATR',
+  'RSI',
+  'EMA20',
+  'EMA30',
+  'EMA50',
+  'EMA200',
+  'VWMA',
+  'MACD.macd',
+  'MACD.signal',
+  'Stoch.K',
+  'Stoch.D',
+  'Stoch.RSI.K',
+  'Stoch.RSI.D',
+  'MoneyFlow',
+  'ChaikinMoneyFlow',
+  'Perf.W',
+  'Perf.1M'
+];
+
+async function fetchTradingViewLiveOverlay(baseStocks) {
+  if (!Array.isArray(baseStocks) || baseStocks.length === 0) return null;
+
+  const tickerToSym = new Map();
+  const tickers = [];
+  baseStocks.forEach((s) => {
+    const clean = String(s.symbol || '').toUpperCase();
+    if (!clean) return;
+    const tvTicker = `NSE:${clean.replace(/-/g, '_')}`;
+    tickerToSym.set(tvTicker, clean);
+    tickers.push(tvTicker);
+    if (clean.includes('&')) {
+      const alt = `NSE:${clean.replace(/&/g, '_')}`;
+      tickerToSym.set(alt, clean);
+      tickers.push(alt);
+    }
+  });
+
+  const res = await fetchWithTimeout(TRADINGVIEW_SCAN_URL, 10000, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    body: JSON.stringify({
+      symbols: { tickers: Array.from(new Set(tickers)), query: { types: [] } },
+      columns: TV_LIVE_COLUMNS
+    })
+  });
+  if (!res.ok) return null;
+  const json = await res.json();
+  const rows = Array.isArray(json?.data) ? json.data : [];
+  if (rows.length === 0) return null;
+
+  const liveMap = new Map();
+  rows.forEach((row) => {
+    if (!row?.s || !Array.isArray(row.d)) return;
+    const sym = tickerToSym.get(row.s) || row.s.replace(/^NSE:/i, '').replace(/_/g, '-').toUpperCase();
+    const closeVal = Number(row.d[0]);
+    if (sym && Number.isFinite(closeVal) && closeVal > 0) {
+      liveMap.set(sym, row.d);
+    }
+  });
+
+  if (liveMap.size === 0) return null;
+
+  const now = new Date();
+  const todayIstShort = now.toLocaleDateString('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short'
+  });
+  const liveStampIst = now.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  });
+
+  const updatedStocks = baseStocks.map((s) => {
+    const d = liveMap.get(s.symbol);
+    if (!d) return s;
+
+    const num = (idx, fallback) => {
+      const v = d[idx];
+      return v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : fallback;
+    };
+
+    const ltp = +num(0, s.ltp).toFixed(2);
+    const changePct = +num(1, s.changePct).toFixed(2);
+    const prevClose = changePct !== -100 ? +(ltp / (1 + changePct / 100)).toFixed(2) : s.prevClose;
+    const openPrice = +num(2, s.openPrice || prevClose).toFixed(2);
+    const dayHigh = +Math.max(ltp, num(3, ltp)).toFixed(2);
+    const dayLow = +Math.min(ltp, num(4, ltp)).toFixed(2);
+    const orbHigh = +(openPrice + (dayHigh - openPrice) * 0.58).toFixed(2);
+    const orbLow = +(openPrice - (openPrice - dayLow) * 0.58).toFixed(2);
+
+    const volumeToday = Math.round(num(5, s.volumeToday));
+    const avgVolume20D = Math.round(num(6, s.avgVolume20D)) || s.avgVolume20D || 1;
+    const rvol = +num(7, volumeToday / Math.max(1, avgVolume20D)).toFixed(2);
+    const atrValue = +num(8, s.atrValue).toFixed(2);
+    const atrPct = ltp > 0 ? +((atrValue / ltp) * 100).toFixed(2) : s.atrPct;
+    const rsi14 = +num(9, s.rsi14).toFixed(1);
+
+    const ema20 = +num(10, s.ema20).toFixed(2);
+    const ema30 = +num(11, ema20 * 0.992).toFixed(2);
+    const ema50 = +num(12, s.ema50).toFixed(2);
+    const ema200 = +num(13, s.ema200).toFixed(2);
+    const ema21 = +(ema20 * 0.9 + ema30 * 0.1).toFixed(2);
+    const ema36 = +(ema30 * 0.7 + ema50 * 0.3).toFixed(2);
+
+    // Recompute 10-day VWMA with today's live price & volume over prior 9 bars when available
+    const priorBars = Array.isArray(s.dailyCandles)
+      ? s.dailyCandles.filter((c) => c.date !== todayIstShort).slice(-9)
+      : [];
+    let vwma10 = +num(14, s.vwma10).toFixed(2);
+    if (priorBars.length >= 5 && volumeToday > 0) {
+      let pv = ltp * volumeToday;
+      let vv = volumeToday;
+      priorBars.forEach((b) => {
+        const bv = Math.max(0, Number(b.volume) || 0);
+        pv += Number(b.close || ltp) * bv;
+        vv += bv;
+      });
+      if (vv > 0) vwma10 = +(pv / vv).toFixed(2);
+    }
+
+    const macd = +num(15, s.macd).toFixed(2);
+    const macdSignal = +num(16, s.macdSignal).toFixed(2);
+    const macdHist = +(macd - macdSignal).toFixed(2);
+    const macdState = macdHist > 0 ? 'Bullish' : macdHist < 0 ? 'Bearish' : 'Neutral';
+
+    const stochK = +num(17, s.stochK).toFixed(1);
+    const stochD = +num(18, s.stochD).toFixed(1);
+    const stochRsiK = +num(19, s.stochRsiK).toFixed(1);
+    const stochRsiD = +num(20, s.stochRsiD).toFixed(1);
+    const stochState = stochK >= stochD ? 'Bullish' : 'Bearish';
+
+    const mfi14 = +num(21, s.mfi14).toFixed(1);
+    const cmf20 = +num(22, s.cmf20).toFixed(3);
+    const ret1w = +num(23, s.ret1w).toFixed(2);
+    const ret1m = +num(24, s.ret1m).toFixed(2);
+
+    // Keep Supertrend responsive to live ATR/price flip
+    const supertrend =
+      ltp >= s.supertrend
+        ? +Math.max(s.supertrend, ema36 - atrValue * 0.9).toFixed(2)
+        : +Math.min(s.supertrend, ema36 + atrValue * 0.9).toFixed(2);
+
+    // Recompute live Buy / Sell Volume & % Buyers / Sellers from today's live OHLCV
+    const orderFlow = computeBuySellOrderFlow({
+      open: openPrice,
+      high: dayHigh,
+      low: dayLow,
+      close: ltp,
+      volume: volumeToday,
+      changePct
+    });
+
+    const weeklyBullish = ltp >= (s.weeklyEma5 || ema21) && (s.weeklyEma5 || ema21) >= (s.weeklyEma10 || ema36) * 0.995;
+
+    // Update or append today's live candle on Tab 2's daily chart
+    const nextCandles = Array.isArray(s.dailyCandles) ? [...s.dailyCandles] : [];
+    const liveCandle = {
+      date: todayIstShort,
+      close: ltp,
+      high: dayHigh,
+      low: dayLow,
+      ema20,
+      ema21,
+      ema36,
+      vwma10,
+      volume: volumeToday
+    };
+    if (nextCandles.length > 0 && nextCandles[nextCandles.length - 1].date === todayIstShort) {
+      nextCandles[nextCandles.length - 1] = liveCandle;
+    } else {
+      nextCandles.push(liveCandle);
+      if (nextCandles.length > 23) nextCandles.shift();
+    }
+
+    return {
+      ...s,
+      ltp,
+      prevClose,
+      openPrice,
+      dayHigh,
+      dayLow,
+      orbHigh,
+      orbLow,
+      changePct,
+      ret1w,
+      ret1m,
+      volumeToday,
+      avgVolume20D,
+      rvol,
+      buyVolume: orderFlow.buyVolume,
+      sellVolume: orderFlow.sellVolume,
+      buyPct: orderFlow.buyPct,
+      sellPct: orderFlow.sellPct,
+      orderFlowSource: orderFlow.source,
+      atrValue,
+      atrPct,
+      rsi14,
+      macd,
+      macdSignal,
+      macdHist,
+      macdState,
+      stochK,
+      stochD,
+      stochRsiK,
+      stochRsiD,
+      stochState,
+      mfi14,
+      cmf20,
+      weeklyBullish,
+      ema20,
+      ema21,
+      vwma10,
+      ema36,
+      ema50,
+      ema200,
+      supertrend,
+      dailyCandles: nextCandles
+    };
+  });
+
+  return {
+    stocks: updatedStocks,
+    liveCount: liveMap.size,
+    liveStampIst: `${liveStampIst} IST`
+  };
+}
+
+// ============================================================================
 // INITIAL FALLBACK STOCK GENERATOR (ONLY SHOWN WHILE INITIAL GITHUB SYNC LOADS)
 // ============================================================================
 const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, pattern, trendType }, idx) => {
@@ -1062,12 +1311,15 @@ export default function App() {
     return NSE_400_UNIVERSE.map(buildInitialSwingStock);
   });
 
-  const [refreshIntervalSec, setRefreshIntervalSec] = useState(60);
+  const [refreshIntervalSec, setRefreshIntervalSec] = useState(30);
   const [syncCount, setSyncCount] = useState(0);
   const [githubMeta, setGithubMeta] = useState(null);
+  const [liveOverlayStamp, setLiveOverlayStamp] = useState('');
+  const [isForceUpdating, setIsForceUpdating] = useState(false);
+  const [forceNotice, setForceNotice] = useState('');
   const [feedInfo, setFeedInfo] = useState({
     mode: 'connecting',
-    label: 'Fetching latest NSE data from GitHub...',
+    label: 'Fetching live NSE data & GitHub baseline...',
     lastUpdated: ''
   });
   const [istClock, setIstClock] = useState('');
@@ -1120,22 +1372,23 @@ export default function App() {
     }
   }, [customJsonUrl]);
 
-  // Persist latest synced GitHub snapshot for instant cold-open hydration
+  // Persist latest synced snapshot for instant cold-open hydration
   useEffect(() => {
-    if (!githubMeta) return;
+    if (!githubMeta && !liveOverlayStamp) return;
     try {
       localStorage.setItem(
         STORAGE_KEYS.SNAPSHOT,
         JSON.stringify({
           fromGitHub: true,
           meta: githubMeta,
+          liveOverlayStamp,
           stocks
         })
       );
     } catch {
       // Ignore storage quota error
     }
-  }, [stocks, githubMeta]);
+  }, [stocks, githubMeta, liveOverlayStamp]);
 
   // Live IST Clock
   useEffect(() => {
@@ -1154,66 +1407,158 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  // Live GitHub JSON Fetcher (runs on open, on tab focus, on timer, and on manual Refresh — refreshes all 3 pages simultaneously)
-  const fetchLiveDailyData = useCallback(async () => {
-    const nowStr = new Intl.DateTimeFormat('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false
-    }).format(new Date());
+  // Two-Stage Fresh Sync: (1) GitHub Baseline (CDN-bypass API on Force) + (2) Real-Time Live NSE Overlay across all 4 pages
+  const fetchLiveDailyData = useCallback(
+    async ({ force = false } = {}) => {
+      const nowStr = new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      }).format(new Date());
 
-    setFeedInfo((prev) => ({
-      ...prev,
-      mode: 'connecting',
-      label: 'Syncing latest NSE data from GitHub...'
-    }));
-
-    const primaryUrl = normalizeGitHubFileUrl(customJsonUrl);
-    const candidates = Array.from(new Set([primaryUrl, GITHUB_PAGES_DATA_URL].filter(Boolean)));
-
-    for (const baseUrl of candidates) {
-      try {
-        const res = await fetchWithTimeout(appendCacheBuster(baseUrl), 12000);
-        if (!res.ok) continue;
-        const json = await res.json();
-        const transformed = transformGitHubMarketData(json);
-        if (transformed && transformed.stocks.length > 0) {
-          setStocks(transformed.stocks);
-          setGithubMeta({ ...transformed.meta, sourceUrl: baseUrl });
-          setSyncCount((c) => c + 1);
-          setFeedInfo({
-            mode: 'live',
-            label: `GitHub Live JSON (${transformed.stocks.length} stocks${
-              transformed.meta.fetchedAt ? ` • Data: ${transformed.meta.fetchedAt}` : ''
-            })`,
-            lastUpdated: nowStr
-          });
-          return;
+      if (force) {
+        setIsForceUpdating(true);
+        setForceNotice('');
+        try {
+          localStorage.removeItem(STORAGE_KEYS.SNAPSHOT);
+        } catch {
+          // Ignore storage error
         }
-      } catch {
-        // Try next GitHub mirror
       }
-    }
 
-    setSyncCount((c) => c + 1);
-    setFeedInfo({
-      mode: 'fallback',
-      label: 'Cached Snapshot (Unable to reach GitHub — click Refresh to retry)',
-      lastUpdated: nowStr
-    });
-  }, [customJsonUrl]);
+      setFeedInfo((prev) => ({
+        ...prev,
+        mode: 'connecting',
+        label: force
+          ? 'Force updating: bypassing cache & pulling live NSE quotes...'
+          : 'Syncing live NSE quotes & GitHub history...'
+      }));
+
+      const primaryUrl = normalizeGitHubFileUrl(customJsonUrl);
+      const isDefaultRepo = primaryUrl === DEFAULT_GITHUB_DATA_URL;
+
+      // On Force Update, query GitHub Contents API raw first to bypass Fastly 5-minute raw CDN cache
+      const ghCandidates = isDefaultRepo
+        ? force
+          ? [
+              { url: GITHUB_API_DATA_URL, headers: { Accept: 'application/vnd.github.raw+json' } },
+              { url: primaryUrl, headers: {} },
+              { url: GITHUB_PAGES_DATA_URL, headers: {} }
+            ]
+          : [
+              { url: primaryUrl, headers: {} },
+              { url: GITHUB_API_DATA_URL, headers: { Accept: 'application/vnd.github.raw+json' } },
+              { url: GITHUB_PAGES_DATA_URL, headers: {} }
+            ]
+        : [
+            { url: primaryUrl, headers: {} },
+            { url: GITHUB_PAGES_DATA_URL, headers: {} }
+          ];
+
+      let baseTransformed = null;
+      let usedSourceUrl = '';
+
+      for (const candidate of ghCandidates) {
+        try {
+          const targetUrl =
+            candidate.url === GITHUB_API_DATA_URL ? candidate.url : appendCacheBuster(candidate.url);
+          const res = await fetchWithTimeout(targetUrl, 12000, { headers: candidate.headers });
+          if (!res.ok) continue;
+          const json = await res.json();
+          const transformed = transformGitHubMarketData(json);
+          if (transformed && transformed.stocks.length > 0) {
+            baseTransformed = transformed;
+            usedSourceUrl = candidate.url;
+            break;
+          }
+        } catch {
+          // Try next GitHub mirror
+        }
+      }
+
+      const workingStocks = baseTransformed ? baseTransformed.stocks : NSE_400_UNIVERSE.map(buildInitialSwingStock);
+      const nextMeta = baseTransformed ? { ...baseTransformed.meta, sourceUrl: usedSourceUrl } : null;
+      if (nextMeta) setGithubMeta(nextMeta);
+
+      // Stage 2: Pull real-time live NSE intraday / latest quotes & indicators directly (CORS-direct batch)
+      let liveOverlay = null;
+      try {
+        liveOverlay = await fetchTradingViewLiveOverlay(workingStocks);
+      } catch {
+        liveOverlay = null;
+      }
+
+      if (liveOverlay && liveOverlay.stocks.length > 0) {
+        setStocks(liveOverlay.stocks);
+        setLiveOverlayStamp(liveOverlay.liveStampIst);
+        setSyncCount((c) => c + 1);
+        setFeedInfo({
+          mode: 'live_intraday',
+          label: `Live NSE Real-Time (${liveOverlay.liveCount}/${liveOverlay.stocks.length} quotes • ${liveOverlay.liveStampIst})${
+            nextMeta?.lastTradingDate ? ` • GitHub History: ${nextMeta.lastTradingDate}` : ''
+          }`,
+          lastUpdated: nowStr
+        });
+        if (force) {
+          setForceNotice(
+            `Force updated ${liveOverlay.liveCount} live NSE stocks at ${nowStr} IST — all 4 pages refreshed!`
+          );
+          setTimeout(() => setForceNotice(''), 5000);
+          setIsForceUpdating(false);
+        }
+        return;
+      }
+
+      if (baseTransformed) {
+        setStocks(baseTransformed.stocks);
+        setSyncCount((c) => c + 1);
+        setFeedInfo({
+          mode: 'live',
+          label: `GitHub Live JSON (${baseTransformed.stocks.length} stocks${
+            baseTransformed.meta.fetchedAt ? ` • Data: ${baseTransformed.meta.fetchedAt}` : ''
+          })`,
+          lastUpdated: nowStr
+        });
+        if (force) {
+          setForceNotice(
+            `Force synced ${baseTransformed.stocks.length} stocks from GitHub at ${nowStr} IST (live intraday feed unavailable).`
+          );
+          setTimeout(() => setForceNotice(''), 5000);
+          setIsForceUpdating(false);
+        }
+        return;
+      }
+
+      setSyncCount((c) => c + 1);
+      setFeedInfo({
+        mode: 'fallback',
+        label: 'Cached Snapshot (Unable to reach live feeds — click Force Update to retry)',
+        lastUpdated: nowStr
+      });
+      if (force) {
+        setForceNotice('Live feed unreachable right now — please check connection and retry Force Update.');
+        setTimeout(() => setForceNotice(''), 5000);
+        setIsForceUpdating(false);
+      }
+    },
+    [customJsonUrl]
+  );
+
+  const handleForceUpdate = useCallback(() => {
+    fetchLiveDailyData({ force: true });
+  }, [fetchLiveDailyData]);
 
   // 1. Refresh immediately whenever dashboard is opened
   useEffect(() => {
-    fetchLiveDailyData();
+    fetchLiveDailyData({ force: false });
   }, [fetchLiveDailyData]);
 
   // 2. Periodic auto-refresh timer
   useEffect(() => {
     if (!refreshIntervalSec || refreshIntervalSec <= 0) return;
-    const id = setInterval(fetchLiveDailyData, refreshIntervalSec * 1000);
+    const id = setInterval(() => fetchLiveDailyData({ force: false }), refreshIntervalSec * 1000);
     return () => clearInterval(id);
   }, [refreshIntervalSec, fetchLiveDailyData]);
 
@@ -1221,7 +1566,7 @@ export default function App() {
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        fetchLiveDailyData();
+        fetchLiveDailyData({ force: false });
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -1627,9 +1972,16 @@ export default function App() {
               className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-indigo-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
             {githubMeta && (
-              <div className="text-[11px] text-emerald-400 bg-emerald-950/30 border border-emerald-500/30 rounded-lg px-3 py-2">
-                Connected: {githubMeta.stockCount} NSE stocks • Updated {githubMeta.fetchedAt || 'Latest'}
-                {githubMeta.lastTradingDate ? ` (Session ${githubMeta.lastTradingDate})` : ''}
+              <div className="text-[11px] text-emerald-400 bg-emerald-950/30 border border-emerald-500/30 rounded-lg px-3 py-2 space-y-0.5">
+                <div>
+                  GitHub History Base: {githubMeta.stockCount} NSE stocks • {githubMeta.fetchedAt || 'Latest'}
+                  {githubMeta.lastTradingDate ? ` (Session ${githubMeta.lastTradingDate})` : ''}
+                </div>
+                {liveOverlayStamp && (
+                  <div className="text-cyan-300 font-semibold">
+                    Live NSE Quote Overlay Active: {liveOverlayStamp}
+                  </div>
+                )}
               </div>
             )}
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1657,11 +2009,11 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setShowFeedModal(false);
-                    fetchLiveDailyData();
+                    handleForceUpdate();
                   }}
-                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white"
+                  className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-xs font-bold text-slate-950"
                 >
-                  Save &amp; Sync Now
+                  Save &amp; Force Update
                 </button>
               </div>
             </div>
@@ -1683,8 +2035,10 @@ export default function App() {
                 </h1>
                 <span
                   className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                    feedInfo.mode === 'live'
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    feedInfo.mode === 'live_intraday'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                      : feedInfo.mode === 'live'
+                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
                       : feedInfo.mode === 'connecting'
                       ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                       : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40'
@@ -1692,10 +2046,18 @@ export default function App() {
                 >
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      feedInfo.mode === 'live' ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'
+                      feedInfo.mode === 'live_intraday' || feedInfo.mode === 'live'
+                        ? 'bg-emerald-400 animate-ping'
+                        : 'bg-amber-400'
                     }`}
                   />
-                  {feedInfo.mode === 'live' ? 'GITHUB LIVE SYNC' : feedInfo.mode === 'connecting' ? 'SYNCING...' : 'CACHED'}
+                  {feedInfo.mode === 'live_intraday'
+                    ? 'LIVE NSE REAL-TIME'
+                    : feedInfo.mode === 'live'
+                    ? 'GITHUB LIVE SYNC'
+                    : feedInfo.mode === 'connecting'
+                    ? 'UPDATING...'
+                    : 'CACHED'}
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -1711,12 +2073,13 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs">
-              <Radio className={`w-3.5 h-3.5 ${refreshIntervalSec > 0 ? 'text-indigo-400 animate-pulse' : 'text-slate-500'}`} />
+              <Radio className={`w-3.5 h-3.5 ${refreshIntervalSec > 0 ? 'text-emerald-400 animate-pulse' : 'text-slate-500'}`} />
               <select
                 value={refreshIntervalSec}
                 onChange={(e) => setRefreshIntervalSec(Number(e.target.value))}
                 className="bg-transparent text-slate-200 font-medium focus:outline-none cursor-pointer"
               >
+                <option value={15} className="bg-slate-900">Auto: 15s</option>
                 <option value={30} className="bg-slate-900">Auto: 30s</option>
                 <option value={60} className="bg-slate-900">Auto: 1m</option>
                 <option value={300} className="bg-slate-900">Auto: 5m</option>
@@ -1726,11 +2089,19 @@ export default function App() {
 
             <button
               type="button"
-              onClick={fetchLiveDailyData}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors"
+              onClick={handleForceUpdate}
+              disabled={isForceUpdating}
+              title="Clear cached snapshot, bypass CDN cache, and pull fresh real-time NSE quotes across all 4 pages"
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all shadow-md ${
+                isForceUpdating
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-wait'
+                  : 'bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 shadow-emerald-500/20'
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${feedInfo.mode === 'connecting' ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Refresh All Pages</span>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isForceUpdating || feedInfo.mode === 'connecting' ? 'animate-spin' : ''}`}
+              />
+              <span>{isForceUpdating ? 'Force Updating...' : 'Force Update'}</span>
             </button>
 
             <button
@@ -1739,10 +2110,26 @@ export default function App() {
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 text-xs font-semibold text-indigo-300 transition-colors"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">GitHub Source</span>
+              <span className="hidden md:inline">Data Source</span>
             </button>
           </div>
         </div>
+
+        {forceNotice && (
+          <div className="bg-emerald-950/80 border-t border-emerald-500/40 px-4 sm:px-6 py-1.5 text-xs font-semibold text-emerald-300 flex items-center justify-between max-w-[1680px] mx-auto">
+            <span className="flex items-center gap-2">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{forceNotice}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setForceNotice('')}
+              className="text-emerald-400 hover:text-white ml-2"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* NAVIGATION TABS */}
         <div className="max-w-[1680px] mx-auto px-4 sm:px-6 py-2 border-t border-slate-800/60 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2">
@@ -1841,7 +2228,7 @@ export default function App() {
                   {formatShares(cumulativeOrderFlow.totalVolume)}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  Till {githubMeta?.fetchedAt || `${feedInfo.lastUpdated || istClock} IST`}
+                  Till {liveOverlayStamp || githubMeta?.fetchedAt || `${feedInfo.lastUpdated || istClock} IST`}
                 </div>
               </div>
 
@@ -2900,7 +3287,7 @@ export default function App() {
                     Live Data Timestamp
                   </div>
                   <div className="text-xs font-bold font-mono text-white mt-1.5 leading-snug">
-                    {githubMeta?.fetchedAt || `${feedInfo.lastUpdated || istClock} IST`}
+                    {liveOverlayStamp || githubMeta?.fetchedAt || `${feedInfo.lastUpdated || istClock} IST`}
                   </div>
                   <div className="text-[10px] text-emerald-400 mt-1">
                     Synced #{syncCount} • {evaluatedStocks.length} NSE Stocks Scanned

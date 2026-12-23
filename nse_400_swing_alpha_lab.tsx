@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
   BarChart3,
   BookOpen,
@@ -1342,11 +1345,13 @@ export default function App() {
   // Show all live stocks sorted by Rule Score by default so live board is never empty on quiet sessions
   const [strictAllRules, setStrictAllRules] = useState(false);
 
-  // Search, Cap Tier & Sector Filters
+  // Search, Cap Tier, Sector Filters & Page 1 Sorter
   const [searchQuery, setSearchQuery] = useState('');
   const [capTierFilter, setCapTierFilter] = useState('ALL');
   const [sectorFilter, setSectorFilter] = useState('ALL');
   const [sortBy, setSortBy] = useState('score');
+  const [sortDir, setSortDir] = useState('desc');
+  const [sortStatusAnnouncement, setSortStatusAnnouncement] = useState('');
 
   // Page 3: Sector Stock Sorter State
   const [sectorStockSortKey, setSectorStockSortKey] = useState('changePct');
@@ -1648,8 +1653,16 @@ export default function App() {
     [evaluatedStocks]
   );
 
-  // Filtered & Sorted Table Rows
+  const page1TextCollator = useMemo(
+    () => new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }),
+    []
+  );
+
+  // Filtered & Sorted Table Rows (supports all Page 1 columns in Asc/Desc order)
   const filteredStocks = useMemo(() => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    const compareNum = (av, bv) => ((Number(av) || 0) - (Number(bv) || 0)) * dir;
+
     return evaluatedStocks
       .filter((s) => {
         if (strictAllRules && !s.isQualified) return false;
@@ -1664,16 +1677,107 @@ export default function App() {
         return true;
       })
       .toSorted((a, b) => {
-        if (sortBy === 'score') return b.score - a.score || b.analysis.breakoutProbability - a.analysis.breakoutProbability;
-        if (sortBy === 'probability') return b.analysis.breakoutProbability - a.analysis.breakoutProbability;
-        if (sortBy === 'rvol') return b.rvol - a.rvol;
-        if (sortBy === 'volume') return b.volumeToday - a.volumeToday;
-        if (sortBy === 'buyPct') return b.buyPct - a.buyPct || b.buyVolume - a.buyVolume;
-        if (sortBy === 'buyVolume') return b.buyVolume - a.buyVolume;
-        if (sortBy === 'atrPct') return b.atrPct - a.atrPct;
-        return a.symbol.localeCompare(b.symbol);
+        if (sortBy === 'score') {
+          return (
+            compareNum(a.score, b.score) ||
+            compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability) ||
+            page1TextCollator.compare(a.symbol, b.symbol)
+          );
+        }
+        if (sortBy === 'symbol') return page1TextCollator.compare(a.symbol, b.symbol) * dir;
+        if (sortBy === 'pattern') {
+          return (
+            page1TextCollator.compare(a.pattern || '', b.pattern || '') * dir ||
+            compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability)
+          );
+        }
+        if (sortBy === 'ltp') return compareNum(a.ltp, b.ltp);
+        if (sortBy === 'changePct') return compareNum(a.changePct, b.changePct);
+        if (sortBy === 'volume') return compareNum(a.volumeToday, b.volumeToday);
+        if (sortBy === 'rvol') return compareNum(a.rvol, b.rvol);
+        if (sortBy === 'buyPct') return compareNum(a.buyPct, b.buyPct) || compareNum(a.buyVolume, b.buyVolume);
+        if (sortBy === 'buyVolume') return compareNum(a.buyVolume, b.buyVolume);
+        if (sortBy === 'atrPct') return compareNum(a.atrPct, b.atrPct);
+        if (sortBy === 'rsi14') return compareNum(a.rsi14, b.rsi14);
+        if (sortBy === 'ema21DiffPct') return compareNum(a.ema21DiffPct, b.ema21DiffPct);
+        if (sortBy === 'vwma10DiffPct') return compareNum(a.vwma10DiffPct, b.vwma10DiffPct);
+        if (sortBy === 'ema36DiffPct') return compareNum(a.ema36DiffPct, b.ema36DiffPct);
+        if (sortBy === 'orbHigh') return compareNum(a.orbHigh, b.orbHigh);
+        if (sortBy === 'entryPrice') return compareNum(a.analysis.entryPrice, b.analysis.entryPrice);
+        if (sortBy === 'stopLoss') return compareNum(a.analysis.stopLoss, b.analysis.stopLoss);
+        if (sortBy === 'target1') return compareNum(a.analysis.target1, b.analysis.target1);
+        if (sortBy === 'probability') return compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability);
+        return page1TextCollator.compare(a.symbol, b.symbol) * dir;
       });
-  }, [evaluatedStocks, strictAllRules, capTierFilter, sectorFilter, searchQuery, sortBy]);
+  }, [evaluatedStocks, strictAllRules, capTierFilter, sectorFilter, searchQuery, sortBy, sortDir, page1TextCollator]);
+
+  const PAGE1_SORT_LABELS = useMemo(
+    () => ({
+      score: 'Rule Match Score',
+      symbol: 'Stock Symbol',
+      changePct: 'Price Change %',
+      ltp: 'Stock Price (LTP)',
+      volume: 'Total Volume',
+      rvol: 'Relative Volume (RVOL)',
+      buyPct: 'Buyers % Orders',
+      buyVolume: 'Cumulative Buy Volume',
+      atrPct: 'ATR %',
+      rsi14: 'RSI (14)',
+      ema21DiffPct: '21 EMA Spread %',
+      vwma10DiffPct: '10D VWMA Spread %',
+      ema36DiffPct: '36 EMA Spread %',
+      orbHigh: 'ORB High',
+      pattern: 'Daily Chart Pattern',
+      entryPrice: 'Swing Entry',
+      stopLoss: 'Stop Loss',
+      target1: 'Target 1',
+      probability: 'Breakout Probability %'
+    }),
+    []
+  );
+
+  const handlePage1ColumnSort = useCallback(
+    (colKey, ownedKeys = [colKey]) => {
+      const isText = colKey === 'symbol' || colKey === 'pattern';
+      const isCurrentlyActive = ownedKeys.includes(sortBy);
+      const nextKey = isCurrentlyActive && sortBy === colKey ? sortBy : colKey;
+      const nextDir =
+        isCurrentlyActive && sortBy === colKey
+          ? sortDir === 'desc'
+            ? 'asc'
+            : 'desc'
+          : isText
+          ? 'asc'
+          : 'desc';
+      setSortBy(nextKey);
+      setSortDir(nextDir);
+      setSortStatusAnnouncement(
+        `Sorted by ${PAGE1_SORT_LABELS[nextKey] || nextKey}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${filteredStocks.length} rows`
+      );
+    },
+    [sortBy, sortDir, filteredStocks.length, PAGE1_SORT_LABELS]
+  );
+
+  const handlePage1DropdownSort = useCallback(
+    (nextKey) => {
+      const isText = nextKey === 'symbol' || nextKey === 'pattern';
+      const nextDir = isText ? 'asc' : 'desc';
+      setSortBy(nextKey);
+      setSortDir(nextDir);
+      setSortStatusAnnouncement(
+        `Sorted by ${PAGE1_SORT_LABELS[nextKey] || nextKey}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${filteredStocks.length} rows`
+      );
+    },
+    [filteredStocks.length, PAGE1_SORT_LABELS]
+  );
+
+  const togglePage1SortDir = useCallback(() => {
+    const nextDir = sortDir === 'desc' ? 'asc' : 'desc';
+    setSortDir(nextDir);
+    setSortStatusAnnouncement(
+      `Sorted by ${PAGE1_SORT_LABELS[sortBy] || sortBy}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${filteredStocks.length} rows`
+    );
+  }, [sortBy, sortDir, filteredStocks.length, PAGE1_SORT_LABELS]);
 
   // Cumulative Market-Wide Volume & Buy/Sell Order Totals till latest update time
   const cumulativeOrderFlow = useMemo(() => {
@@ -2492,46 +2596,134 @@ export default function App() {
                   </select>
                 </div>
 
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="text-slate-400">Sort By:</span>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label htmlFor="page1-sort-select" className="text-slate-400 font-medium">
+                    Sort By:
+                  </label>
                   <select
+                    id="page1-sort-select"
                     value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value)}
-                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                    onChange={(e) => handlePage1DropdownSort(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-semibold text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="score">Rule Match Score &amp; Prob %</option>
+                    <option value="changePct">Price Change %</option>
+                    <option value="ltp">Stock Price (LTP)</option>
                     <option value="probability">Breakout Probability %</option>
                     <option value="buyPct">Buyers % Orders</option>
                     <option value="buyVolume">Cumulative Buy Volume</option>
                     <option value="volume">Total Volume (Shares)</option>
                     <option value="rvol">Relative Volume (RVOL)</option>
                     <option value="atrPct">ATR % Volatility</option>
-                    <option value="symbol">Alphabetical (A–Z)</option>
+                    <option value="rsi14">RSI (14)</option>
+                    <option value="ema21DiffPct">21 EMA Spread %</option>
+                    <option value="vwma10DiffPct">10D VWMA Spread %</option>
+                    <option value="ema36DiffPct">36 EMA Spread %</option>
+                    <option value="orbHigh">ORB High</option>
+                    <option value="entryPrice">Swing Entry</option>
+                    <option value="stopLoss">Stop Loss</option>
+                    <option value="target1">Target 1</option>
+                    <option value="pattern">Daily Chart Pattern</option>
+                    <option value="symbol">Stock Symbol (A–Z)</option>
                   </select>
+
+                  <button
+                    type="button"
+                    onClick={togglePage1SortDir}
+                    title="Toggle ascending / descending sort order"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+                  >
+                    {sortDir === 'desc' ? (
+                      <>
+                        <TrendingDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Desc (High → Low)</span>
+                      </>
+                    ) : (
+                      <>
+                        <TrendingUp className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Asc (Low → High)</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
             </div>
 
+            {/* Screen-reader live region for Page 1 sort updates */}
+            <div role="status" className="sr-only">
+              {sortStatusAnnouncement}
+            </div>
+
             {/* SWING SCREENER RESULTS TABLE */}
             <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
+              <div
+                className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-indigo-400"
+                role="region"
+                aria-labelledby="page1-screener-caption"
+                tabIndex={0}
+              >
+                <table className="w-full min-w-[1160px] text-left border-collapse">
+                  <caption id="page1-screener-caption" className="sr-only">
+                    NSE 400 Swing Screener Results
+                  </caption>
                   <thead>
                     <tr className="bg-slate-950 border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
-                      <th className="py-3 px-3">Stock / Cap Tier</th>
-                      <th className="py-3 px-3 text-right">LTP / Chg %</th>
-                      <th className="py-3 px-3 text-right">Total Volume / RVOL</th>
-                      <th className="py-3 px-3 text-right">Buy / Sell Vol &amp; % Orders</th>
-                      <th className="py-3 px-3 text-right">ATR %</th>
-                      <th className="py-3 px-3 text-right">RSI (14)</th>
-                      <th className="py-3 px-3 text-right">21E / 10D VWMA / 36E / ST</th>
-                      <th className="py-3 px-3 text-right">ORB High</th>
-                      <th className="py-3 px-3">Daily Chart Pattern</th>
-                      <th className="py-3 px-3 text-right text-sky-400">Swing Entry</th>
-                      <th className="py-3 px-3 text-right text-rose-400">Stop Loss</th>
-                      <th className="py-3 px-3 text-right text-emerald-400">Targets (T1 / T2)</th>
-                      <th className="py-3 px-3 text-center">Breakout Prob</th>
-                      <th className="py-3 px-3 text-center">Report &amp; TV Chart</th>
+                      {[
+                        { label: 'Stock / Cap Tier', sortKey: 'symbol', ownedKeys: ['symbol', 'score'], align: 'left' },
+                        { label: 'LTP / Chg %', sortKey: 'changePct', ownedKeys: ['changePct', 'ltp'], align: 'right' },
+                        { label: 'Total Volume / RVOL', sortKey: 'volume', ownedKeys: ['volume', 'rvol'], align: 'right' },
+                        { label: 'Buy / Sell Vol & % Orders', sortKey: 'buyPct', ownedKeys: ['buyPct', 'buyVolume'], align: 'right' },
+                        { label: 'ATR %', sortKey: 'atrPct', ownedKeys: ['atrPct'], align: 'right' },
+                        { label: 'RSI (14)', sortKey: 'rsi14', ownedKeys: ['rsi14'], align: 'right' },
+                        { label: '21E / 10D VWMA / 36E / ST', sortKey: 'ema21DiffPct', ownedKeys: ['ema21DiffPct', 'vwma10DiffPct', 'ema36DiffPct'], align: 'right' },
+                        { label: 'ORB High', sortKey: 'orbHigh', ownedKeys: ['orbHigh'], align: 'right' },
+                        { label: 'Daily Chart Pattern', sortKey: 'pattern', ownedKeys: ['pattern'], align: 'left' },
+                        { label: 'Swing Entry', sortKey: 'entryPrice', ownedKeys: ['entryPrice'], align: 'right', colorClass: 'text-sky-400' },
+                        { label: 'Stop Loss', sortKey: 'stopLoss', ownedKeys: ['stopLoss'], align: 'right', colorClass: 'text-rose-400' },
+                        { label: 'Targets (T1 / T2)', sortKey: 'target1', ownedKeys: ['target1'], align: 'right', colorClass: 'text-emerald-400' },
+                        { label: 'Breakout Prob', sortKey: 'probability', ownedKeys: ['probability'], align: 'center' }
+                      ].map((col) => {
+                        const isActive = col.ownedKeys.includes(sortBy);
+                        const justifyClass =
+                          col.align === 'right'
+                            ? 'justify-end text-right'
+                            : col.align === 'center'
+                            ? 'justify-center text-center'
+                            : 'justify-start text-left';
+                        return (
+                          <th
+                            key={col.sortKey}
+                            scope="col"
+                            aria-sort={isActive ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+                            className={`p-0 align-middle transition-colors ${
+                              isActive ? 'bg-indigo-500/10' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              aria-description="Sortable"
+                              onClick={() => handlePage1ColumnSort(col.sortKey, col.ownedKeys)}
+                              className={`w-full min-h-[40px] py-3 px-3 inline-flex items-center gap-1 uppercase tracking-wider font-semibold cursor-pointer hover:bg-slate-900/90 hover:text-white transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-400 ${justifyClass} ${
+                                isActive ? 'text-indigo-300' : col.colorClass || 'text-slate-400'
+                              }`}
+                            >
+                              <span>{col.label}</span>
+                              {isActive ? (
+                                sortDir === 'asc' ? (
+                                  <ArrowUp className="w-3.5 h-3.5 shrink-0 text-indigo-400" aria-hidden="true" />
+                                ) : (
+                                  <ArrowDown className="w-3.5 h-3.5 shrink-0 text-indigo-400" aria-hidden="true" />
+                                )
+                              ) : (
+                                <ArrowUpDown className="w-3 h-3 shrink-0 opacity-40" aria-hidden="true" />
+                              )}
+                            </button>
+                          </th>
+                        );
+                      })}
+                      <th scope="col" className="py-3 px-3 text-center whitespace-nowrap">
+                        Report &amp; TV Chart
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70 text-xs">

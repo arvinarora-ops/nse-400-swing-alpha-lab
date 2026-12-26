@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -15,6 +15,7 @@ import {
   ExternalLink,
   Filter,
   Flame,
+  Globe,
   Layers,
   Radio,
   RefreshCw,
@@ -550,6 +551,7 @@ function transformGitHubMarketData(payload) {
     const ema20Arr = closes.length > 0 ? computeEmaArray(closes, 20) : [];
     const ema21Arr = closes.length > 0 ? computeEmaArray(closes, 21) : [];
     const ema36Arr = closes.length > 0 ? computeEmaArray(closes, 36) : [];
+    const ema50Arr = closes.length > 0 ? computeEmaArray(closes, 50) : [];
     const vwma10Arr = closes.length > 0 ? computeVwmaArray(closes, vols, 10) : [];
 
     const latestBar = history.length > 0 ? history[history.length - 1] : null;
@@ -582,6 +584,8 @@ function transformGitHubMarketData(payload) {
     const openPrice = latestBar && Number(latestBar[1]) > 0 ? +Number(latestBar[1]).toFixed(2) : prevClose;
     const dayHigh = latestBar && Number(latestBar[2]) > 0 ? +Number(latestBar[2]).toFixed(2) : Math.max(ltp, openPrice);
     const dayLow = latestBar && Number(latestBar[3]) > 0 ? +Number(latestBar[3]).toFixed(2) : Math.min(ltp, openPrice);
+    const pdh = prevBar && Number(prevBar[2]) > 0 ? +Number(prevBar[2]).toFixed(2) : dayHigh;
+    const pdl = prevBar && Number(prevBar[3]) > 0 ? +Number(prevBar[3]).toFixed(2) : dayLow;
 
     const orbHigh = +(openPrice + (dayHigh - openPrice) * 0.58).toFixed(2);
     const orbLow = +(openPrice - (openPrice - dayLow) * 0.58).toFixed(2);
@@ -667,6 +671,7 @@ function transformGitHubMarketData(payload) {
               ema20: +(Number(b[6]) || ema20Arr[fullIdx] || ema20).toFixed(2),
               ema21: +(ema21Arr[fullIdx] || ema21).toFixed(2),
               ema36: +(ema36Arr[fullIdx] || ema36).toFixed(2),
+              ema50: +(Number(b[7]) || ema50Arr[fullIdx] || ema50).toFixed(2),
               vwma10: +(Number(b[13]) || vwma10Arr[fullIdx] || vwma10).toFixed(2),
               volume: Math.round(Number(b[5]) || 0)
             };
@@ -680,6 +685,7 @@ function transformGitHubMarketData(payload) {
               ema20,
               ema21,
               ema36,
+              ema50,
               vwma10,
               volume: volumeToday
             }
@@ -709,6 +715,8 @@ function transformGitHubMarketData(payload) {
       openPrice,
       dayHigh,
       dayLow,
+      pdh,
+      pdl,
       orbHigh,
       orbLow,
       changePct,
@@ -790,7 +798,17 @@ const TV_LIVE_COLUMNS = [
   'MoneyFlow',
   'ChaikinMoneyFlow',
   'Perf.W',
-  'Perf.1M'
+  'Perf.1M',
+  'high[1]',
+  'low[1]'
+];
+
+const ALL_NSE_SCAN_COLUMNS = [
+  'name',
+  'description',
+  'sector',
+  'market_cap_basic',
+  ...TV_LIVE_COLUMNS
 ];
 
 async function fetchTradingViewLiveOverlay(baseStocks) {
@@ -868,6 +886,8 @@ async function fetchTradingViewLiveOverlay(baseStocks) {
     const openPrice = +num(2, s.openPrice || prevClose).toFixed(2);
     const dayHigh = +Math.max(ltp, num(3, ltp)).toFixed(2);
     const dayLow = +Math.min(ltp, num(4, ltp)).toFixed(2);
+    const pdh = +num(25, s.pdh || dayHigh).toFixed(2);
+    const pdl = +num(26, s.pdl || dayLow).toFixed(2);
     const orbHigh = +(openPrice + (dayHigh - openPrice) * 0.58).toFixed(2);
     const orbLow = +(openPrice - (openPrice - dayLow) * 0.58).toFixed(2);
 
@@ -945,6 +965,7 @@ async function fetchTradingViewLiveOverlay(baseStocks) {
       ema20,
       ema21,
       ema36,
+      ema50,
       vwma10,
       volume: volumeToday
     };
@@ -962,6 +983,8 @@ async function fetchTradingViewLiveOverlay(baseStocks) {
       openPrice,
       dayHigh,
       dayLow,
+      pdh,
+      pdl,
       orbHigh,
       orbLow,
       changePct,
@@ -1004,6 +1027,241 @@ async function fetchTradingViewLiveOverlay(baseStocks) {
   return {
     stocks: updatedStocks,
     liveCount: liveMap.size,
+    liveStampIst: `${liveStampIst} IST`
+  };
+}
+
+// ============================================================================
+// ALL-NSE SEGMENT LIVE SCANNER (ANY NSE EQUITY ₹100–₹2000 FULFILLING PAGE 1 RULES)
+// ============================================================================
+async function fetchAllNseSegmentStocks({ minPrice = 100, maxPrice = 2000, minVolumeM = 1, baseStocks = [] } = {}) {
+  const safeMinP = Math.max(1, Number(minPrice) || 100);
+  const safeMaxP = Math.max(safeMinP, Number(maxPrice) || 2000);
+  const safeMinVol = Math.max(0, (Number(minVolumeM) || 0) * 1_000_000);
+
+  const payload = {
+    filter: [
+      { left: 'exchange', operation: 'equal', right: 'NSE' },
+      { left: 'type', operation: 'in_range', right: ['stock', 'dr'] },
+      { left: 'close', operation: 'in_range', right: [safeMinP, safeMaxP] },
+      { left: 'volume', operation: 'greater', right: safeMinVol }
+    ],
+    options: { lang: 'en' },
+    markets: ['india'],
+    symbols: { query: { types: [] }, tickers: [] },
+    columns: ALL_NSE_SCAN_COLUMNS,
+    sort: { sortBy: 'relative_volume_10d_calc', sortOrder: 'desc' },
+    range: [0, 500]
+  };
+
+  const res = await fetchWithTimeout(TRADINGVIEW_SCAN_URL, 12000, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) return null;
+  const json = await res.json();
+  const rows = Array.isArray(json?.data) ? json.data : [];
+  if (rows.length === 0) return null;
+
+  const baseBySym = new Map();
+  baseStocks.forEach((b) => {
+    if (b?.symbol) baseBySym.set(String(b.symbol).toUpperCase(), b);
+  });
+
+  const now = new Date();
+  const todayIstShort = now.toLocaleDateString('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short'
+  });
+  const liveStampIst = now.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  });
+
+  const mapped = [];
+  rows.forEach((row) => {
+    const d = row?.d;
+    if (!Array.isArray(d) || d.length < 28) return;
+    const rawSym = String(d[0] || row.s?.replace(/^NSE:/i, '') || '').trim().toUpperCase();
+    const ltpRaw = Number(d[4]);
+    if (!rawSym || !Number.isFinite(ltpRaw) || ltpRaw <= 0) return;
+
+    const existing = baseBySym.get(rawSym);
+    const num = (idx, fallback) => {
+      const v = d[idx];
+      return v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : fallback;
+    };
+
+    const name = String(d[1] || existing?.name || rawSym);
+    const rawSector = String(d[2] || existing?.sector || 'General');
+    const sector = SECTOR_LABEL_MAP[rawSector] || rawSector;
+    const marketCapCr = num(3, 0) > 0 ? Math.round(num(3, 0) / 1e7) : 0;
+    const segment =
+      marketCapCr >= 20000
+        ? 'Large Cap'
+        : marketCapCr >= 5000
+        ? 'Mid Cap'
+        : marketCapCr >= 1000
+        ? 'Small Cap'
+        : 'Micro / SME';
+
+    const ltp = +ltpRaw.toFixed(2);
+    const changePct = +num(5, 0).toFixed(2);
+    const prevClose = changePct !== -100 ? +(ltp / (1 + changePct / 100)).toFixed(2) : ltp;
+    const openPrice = +num(6, prevClose).toFixed(2);
+    const dayHigh = +Math.max(ltp, num(7, ltp)).toFixed(2);
+    const dayLow = +Math.min(ltp, num(8, ltp)).toFixed(2);
+    const pdh = +num(29, existing?.pdh || dayHigh).toFixed(2);
+    const pdl = +num(30, existing?.pdl || dayLow).toFixed(2);
+    const orbHigh = +(openPrice + (dayHigh - openPrice) * 0.58).toFixed(2);
+    const orbLow = +(openPrice - (openPrice - dayLow) * 0.58).toFixed(2);
+
+    const volumeToday = Math.round(num(9, 0));
+    const avgVolume20D = Math.round(num(10, volumeToday)) || volumeToday || 1;
+    const rvol = +num(11, volumeToday / Math.max(1, avgVolume20D)).toFixed(2);
+    const atrValue = +num(12, ltp * 0.03).toFixed(2);
+    const atrPct = ltp > 0 ? +((atrValue / ltp) * 100).toFixed(2) : 3;
+    const rsi14 = +num(13, 55).toFixed(1);
+
+    const ema20 = +num(14, ltp * 0.985).toFixed(2);
+    const ema30 = +num(15, ema20 * 0.992).toFixed(2);
+    const ema50 = +num(16, ema20 * 0.965).toFixed(2);
+    const ema200 = +num(17, ema50 * 0.93).toFixed(2);
+    const ema21 = +(ema20 * 0.9 + ema30 * 0.1).toFixed(2);
+    const ema36 = +(ema30 * 0.7 + ema50 * 0.3).toFixed(2);
+    const vwma10 = +num(18, existing?.vwma10 || ema20).toFixed(2);
+
+    const macd = +num(19, 0).toFixed(2);
+    const macdSignal = +num(20, 0).toFixed(2);
+    const macdHist = +(macd - macdSignal).toFixed(2);
+    const macdState = macdHist > 0 ? 'Bullish' : macdHist < 0 ? 'Bearish' : 'Neutral';
+
+    const stochK = +num(21, 55).toFixed(1);
+    const stochD = +num(22, 50).toFixed(1);
+    const stochRsiK = +num(23, stochK).toFixed(1);
+    const stochRsiD = +num(24, stochD).toFixed(1);
+    const stochState = stochK >= stochD ? 'Bullish' : 'Bearish';
+
+    const mfi14 = +num(25, 55).toFixed(1);
+    const cmf20 = +num(26, 0.05).toFixed(3);
+    const ret1w = +num(27, changePct).toFixed(2);
+    const ret1m = +num(28, ret1w).toFixed(2);
+
+    const supertrend =
+      existing?.supertrend && ltp >= existing.supertrend
+        ? +Math.max(existing.supertrend, ema36 - atrValue * 0.9).toFixed(2)
+        : ltp >= ema36
+        ? +(ema36 - atrValue * 0.55).toFixed(2)
+        : +(ema36 + atrValue * 0.55).toFixed(2);
+
+    const orderFlow = computeBuySellOrderFlow({
+      open: openPrice,
+      high: dayHigh,
+      low: dayLow,
+      close: ltp,
+      volume: volumeToday,
+      changePct
+    });
+
+    const pattern =
+      existing?.pattern ||
+      (ltp > pdh && ltp > orbHigh
+        ? 'PDH + ORB Breakout'
+        : ltp > orbHigh
+        ? 'ORB Momentum Breakout'
+        : ltp > ema21 && ltp > ema50
+        ? '21/50 EMA Trend Continuation'
+        : 'Base Consolidation');
+    const trendType = ltp > ema36 && ltp > ema50 ? 'Uptrend' : ltp > ema21 ? 'Reversal' : 'Consolidation';
+
+    // Reuse GitHub history candles if available, else synthesize 20-day daily structure anchored to live MAs/PDH/PDL
+    const dailyCandles =
+      existing?.dailyCandles?.length >= 5
+        ? existing.dailyCandles
+        : Array.from({ length: 18 }, (_, i) => {
+            const p = (i + 1) / 18;
+            const c = i === 17 ? ltp : i === 16 ? prevClose : +(ema50 + (prevClose - ema50) * p).toFixed(2);
+            return {
+              date: i === 17 ? todayIstShort : `D-${17 - i}`,
+              close: c,
+              high: i === 17 ? dayHigh : i === 16 ? pdh : +(c + atrValue * 0.45).toFixed(2),
+              low: i === 17 ? dayLow : i === 16 ? pdl : +(c - atrValue * 0.45).toFixed(2),
+              ema20: +(ema20 * (0.97 + 0.03 * p)).toFixed(2),
+              ema21: +(ema21 * (0.97 + 0.03 * p)).toFixed(2),
+              ema36: +(ema36 * (0.98 + 0.02 * p)).toFixed(2),
+              ema50: +(ema50 * (0.985 + 0.015 * p)).toFixed(2),
+              vwma10: +(vwma10 * (0.975 + 0.025 * p)).toFixed(2),
+              volume: i === 17 ? volumeToday : avgVolume20D
+            };
+          });
+
+    mapped.push({
+      symbol: rawSym,
+      name,
+      sector,
+      capTier: segment,
+      marketCapCr,
+      pattern,
+      trendType,
+      ltp,
+      prevClose,
+      openPrice,
+      dayHigh,
+      dayLow,
+      pdh,
+      pdl,
+      orbHigh,
+      orbLow,
+      changePct,
+      ret1w,
+      ret1m,
+      volumeToday,
+      avgVolume20D,
+      rvol,
+      buyVolume: orderFlow.buyVolume,
+      sellVolume: orderFlow.sellVolume,
+      buyPct: orderFlow.buyPct,
+      sellPct: orderFlow.sellPct,
+      orderFlowSource: orderFlow.source,
+      atrValue,
+      atrPct,
+      rsi14,
+      macd,
+      macdSignal,
+      macdHist,
+      macdState,
+      stochK,
+      stochD,
+      stochRsiK,
+      stochRsiD,
+      stochState,
+      mfi14,
+      cmf20,
+      weeklyEma5: existing?.weeklyEma5 || ema21,
+      weeklyEma10: existing?.weeklyEma10 || ema36,
+      weeklyBullish: ltp >= ema21 && ema21 >= ema36 * 0.995,
+      ema20,
+      ema21,
+      vwma10,
+      ema36,
+      ema50,
+      ema200,
+      supertrend,
+      dailyCandles
+    });
+  });
+
+  return {
+    stocks: mapped,
+    totalScanned: Number(json?.totalCount) || mapped.length,
     liveStampIst: `${liveStampIst} IST`
   };
 }
@@ -1079,6 +1337,7 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
     const dEma21 = +(dEma20 * 0.998).toFixed(2);
     const dVwma10 = +(close * (1 - ema20OffsetPct * 0.65 * progress)).toFixed(2);
     const dEma36 = +(dEma20 * 0.985).toFixed(2);
+    const dEma50 = +(dEma20 * 0.962).toFixed(2);
     const dayVol =
       dIdx === 21
         ? volumeToday
@@ -1093,6 +1352,7 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
       ema21: dEma21,
       vwma10: dVwma10,
       ema36: dEma36,
+      ema50: dEma50,
       volume: dayVol
     };
   });
@@ -1102,6 +1362,9 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
   dailyCandles[dailyCandles.length - 1].ema21 = ema21;
   dailyCandles[dailyCandles.length - 1].vwma10 = vwma10;
   dailyCandles[dailyCandles.length - 1].ema36 = ema36;
+  dailyCandles[dailyCandles.length - 1].ema50 = ema50;
+  const pdh = +(dailyCandles[dailyCandles.length - 2]?.high || dayHigh).toFixed(2);
+  const pdl = +(dailyCandles[dailyCandles.length - 2]?.low || dayLow).toFixed(2);
 
   return {
     symbol,
@@ -1115,6 +1378,8 @@ const buildInitialSwingStock = ({ symbol, name, sector, capTier, basePrice, patt
     openPrice,
     dayHigh,
     dayLow,
+    pdh,
+    pdl,
     orbHigh,
     orbLow,
     changePct,
@@ -1365,8 +1630,27 @@ export default function App() {
   const [mtfSortBy, setMtfSortBy] = useState('rankScore');
   const [mtfLeverage, setMtfLeverage] = useState(3); // 1x, 2x, 3x, 4x MTF Margin Leverage
 
+  // Page 5: All-NSE Segment ₹100–₹2000 Screener State (Any NSE equity fulfilling all Page 1 parameters)
+  const [allNseRawStocks, setAllNseRawStocks] = useState([]);
+  const [allNseTotalScanned, setAllNseTotalScanned] = useState(0);
+  const [allNseStamp, setAllNseStamp] = useState('');
+  const [allNseScanning, setAllNseScanning] = useState(false);
+  const [allNseRuleMode, setAllNseRuleMode] = useState('strict'); // 'strict' (9/9) | 'near' (8/9+) | 'all'
+  const [allNseSegmentFilter, setAllNseSegmentFilter] = useState('ALL');
+  const [allNseSectorFilter, setAllNseSectorFilter] = useState('ALL');
+  const [allNsePdFilter, setAllNsePdFilter] = useState('ALL'); // 'ALL' | 'PDH' | 'PDL'
+  const [allNseSearch, setAllNseSearch] = useState('');
+  const [allNseSortBy, setAllNseSortBy] = useState('score');
+  const [allNseSortDir, setAllNseSortDir] = useState('desc');
+  const [allNseSortAnnouncement, setAllNseSortAnnouncement] = useState('');
+
   // Active Stock for Full Daily Swing Analysis
   const [selectedSymbol, setSelectedSymbol] = useState('SBIN');
+
+  const criteriaScanRef = useRef({ minPrice, maxPrice, minVolumeM });
+  criteriaScanRef.current = { minPrice, maxPrice, minVolumeM };
+  const stocksRef = useRef(stocks);
+  stocksRef.current = stocks;
 
   // Persist configured GitHub JSON URL
   useEffect(() => {
@@ -1487,12 +1771,26 @@ export default function App() {
       const nextMeta = baseTransformed ? { ...baseTransformed.meta, sourceUrl: usedSourceUrl } : null;
       if (nextMeta) setGithubMeta(nextMeta);
 
-      // Stage 2: Pull real-time live NSE intraday / latest quotes & indicators directly (CORS-direct batch)
-      let liveOverlay = null;
-      try {
-        liveOverlay = await fetchTradingViewLiveOverlay(workingStocks);
-      } catch {
-        liveOverlay = null;
+      // Stage 2: Pull real-time live NSE intraday quotes & scan ALL NSE segments simultaneously
+      setAllNseScanning(true);
+      const { minPrice: scanMinP, maxPrice: scanMaxP, minVolumeM: scanMinVolM } = criteriaScanRef.current;
+      const [overlayResult, allNseResult] = await Promise.allSettled([
+        fetchTradingViewLiveOverlay(workingStocks),
+        fetchAllNseSegmentStocks({
+          minPrice: scanMinP,
+          maxPrice: scanMaxP,
+          minVolumeM: scanMinVolM,
+          baseStocks: workingStocks
+        })
+      ]);
+      setAllNseScanning(false);
+
+      const liveOverlay = overlayResult.status === 'fulfilled' ? overlayResult.value : null;
+      const allNseScan = allNseResult.status === 'fulfilled' ? allNseResult.value : null;
+      if (allNseScan && allNseScan.stocks.length > 0) {
+        setAllNseRawStocks(allNseScan.stocks);
+        setAllNseTotalScanned(allNseScan.totalScanned);
+        setAllNseStamp(allNseScan.liveStampIst);
       }
 
       if (liveOverlay && liveOverlay.stocks.length > 0) {
@@ -1501,14 +1799,16 @@ export default function App() {
         setSyncCount((c) => c + 1);
         setFeedInfo({
           mode: 'live_intraday',
-          label: `Live NSE Real-Time (${liveOverlay.liveCount}/${liveOverlay.stocks.length} quotes • ${liveOverlay.liveStampIst})${
+          label: `Live NSE Real-Time (${liveOverlay.liveCount}/${liveOverlay.stocks.length} quotes${
+            allNseScan ? ` • ${allNseScan.totalScanned} All-NSE` : ''
+          } • ${liveOverlay.liveStampIst})${
             nextMeta?.lastTradingDate ? ` • GitHub History: ${nextMeta.lastTradingDate}` : ''
           }`,
           lastUpdated: nowStr
         });
         if (force) {
           setForceNotice(
-            `Force updated ${liveOverlay.liveCount} live NSE stocks at ${nowStr} IST — all 4 pages refreshed!`
+            `Force updated ${liveOverlay.liveCount} NSE 400 + ${allNseScan?.totalScanned || 0} All-NSE stocks at ${nowStr} IST — all 5 pages refreshed!`
           );
           setTimeout(() => setForceNotice(''), 5000);
           setIsForceUpdating(false);
@@ -1578,11 +1878,41 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [fetchLiveDailyData]);
 
+  // 4. Re-scan All-NSE segments automatically when Page 1 price or min-volume bounds are edited
+  const isFirstBoundsRender = useRef(true);
+  useEffect(() => {
+    if (isFirstBoundsRender.current) {
+      isFirstBoundsRender.current = false;
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setAllNseScanning(true);
+      try {
+        const res = await fetchAllNseSegmentStocks({
+          minPrice,
+          maxPrice,
+          minVolumeM,
+          baseStocks: stocksRef.current
+        });
+        if (res && res.stocks.length > 0) {
+          setAllNseRawStocks(res.stocks);
+          setAllNseTotalScanned(res.totalScanned);
+          setAllNseStamp(res.liveStampIst);
+        }
+      } catch {
+        // Keep existing All-NSE snapshot if transient network error occurs
+      } finally {
+        setAllNseScanning(false);
+      }
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [minPrice, maxPrice, minVolumeM]);
+
   // ============================================================================
-  // EVALUATE ALL 9 SWING TRADING RULES + FULL ANALYSIS FOR EVERY STOCK
+  // SHARED 9-RULE SWING EVALUATOR (USED IDENTICALLY BY PAGE 1 & PAGE 5 ALL-NSE)
   // ============================================================================
-  const evaluatedStocks = useMemo(() => {
-    return stocks.map((stock) => {
+  const evaluateSwingStock = useCallback(
+    (stock) => {
       const r1_price = stock.ltp >= minPrice && stock.ltp <= maxPrice;
       const r2_volume = stock.volumeToday > minVolumeM * 1_000_000;
       const r3_atr = stock.atrPct >= minAtrPct && stock.atrPct <= maxAtrPct;
@@ -1591,6 +1921,18 @@ export default function App() {
       const ema21DiffPct = +(((stock.ltp - stock.ema21) / Math.max(0.01, stock.ema21)) * 100).toFixed(2);
       const vwma10DiffPct = +(((stock.ltp - stock.vwma10) / Math.max(0.01, stock.vwma10)) * 100).toFixed(2);
       const ema36DiffPct = +(((stock.ltp - stock.ema36) / Math.max(0.01, stock.ema36)) * 100).toFixed(2);
+      const ema50DiffPct = +(((stock.ltp - stock.ema50) / Math.max(0.01, stock.ema50)) * 100).toFixed(2);
+
+      const pdh = +(Number(stock.pdh) || stock.dayHigh || stock.ltp).toFixed(2);
+      const pdl = +(Number(stock.pdl) || stock.dayLow || stock.ltp).toFixed(2);
+      const isPdhBreakout = pdh > 0 && stock.ltp > pdh;
+      const isPdlBreakdown = pdl > 0 && stock.ltp < pdl;
+      const pdBreakoutStatus = isPdhBreakout
+        ? 'PDH Breakout'
+        : isPdlBreakdown
+        ? 'PDL Breakdown'
+        : 'Inside PD';
+      const pdBreakoutRank = isPdhBreakout ? 2 : isPdlBreakdown ? -1 : 0;
 
       const r5_ema36 = stock.ltp > stock.ema36;
       const r6_supertrend = stock.ltp > stock.supertrend;
@@ -1617,9 +1959,16 @@ export default function App() {
 
       return {
         ...stock,
+        pdh,
+        pdl,
+        isPdhBreakout,
+        isPdlBreakdown,
+        pdBreakoutStatus,
+        pdBreakoutRank,
         ema21DiffPct,
         vwma10DiffPct,
         ema36DiffPct,
+        ema50DiffPct,
         rules,
         score,
         isQualified,
@@ -1627,21 +1976,47 @@ export default function App() {
         mtf,
         tvDailyUrl: `https://www.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(stock.symbol)}&interval=D`
       };
-    });
-  }, [
-    stocks,
-    minPrice,
-    maxPrice,
-    minVolumeM,
-    minAtrPct,
-    maxAtrPct,
-    minRsi,
-    maxRsi,
-    minRvol,
-    minChangePct,
-    maxChangePct,
-    requireOrbBreakout
-  ]);
+    },
+    [
+      minPrice,
+      maxPrice,
+      minVolumeM,
+      minAtrPct,
+      maxAtrPct,
+      minRsi,
+      maxRsi,
+      minRvol,
+      minChangePct,
+      maxChangePct,
+      requireOrbBreakout
+    ]
+  );
+
+  const evaluatedStocks = useMemo(
+    () => stocks.map(evaluateSwingStock),
+    [stocks, evaluateSwingStock]
+  );
+
+  // Page 5: All-NSE Segment Evaluated Pool (strictly uses the exact same 9 Page 1 parameters)
+  const allNseEvaluated = useMemo(
+    () => allNseRawStocks.map(evaluateSwingStock),
+    [allNseRawStocks, evaluateSwingStock]
+  );
+
+  const allNseStrictCount = useMemo(
+    () => allNseEvaluated.filter((s) => s.isQualified).length,
+    [allNseEvaluated]
+  );
+
+  const allNseNearCount = useMemo(
+    () => allNseEvaluated.filter((s) => s.score >= 8).length,
+    [allNseEvaluated]
+  );
+
+  const allNseUniqueSectors = useMemo(
+    () => Array.from(new Set(allNseEvaluated.map((s) => s.sector))).toSorted(),
+    [allNseEvaluated]
+  );
 
   const qualifiedCount = useMemo(
     () => evaluatedStocks.filter((s) => s.isQualified).length,
@@ -1658,58 +2033,116 @@ export default function App() {
     []
   );
 
-  // Filtered & Sorted Table Rows (supports all Page 1 columns in Asc/Desc order)
-  const filteredStocks = useMemo(() => {
-    const dir = sortDir === 'asc' ? 1 : -1;
-    const compareNum = (av, bv) => ((Number(av) || 0) - (Number(bv) || 0)) * dir;
+  const sortSwingRows = useCallback(
+    (rows, key, dirKey) => {
+      const dir = dirKey === 'asc' ? 1 : -1;
+      const compareNum = (av, bv) => ((Number(av) || 0) - (Number(bv) || 0)) * dir;
 
-    return evaluatedStocks
-      .filter((s) => {
-        if (strictAllRules && !s.isQualified) return false;
-        if (capTierFilter !== 'ALL' && s.capTier !== capTierFilter) return false;
-        if (sectorFilter !== 'ALL' && s.sector !== sectorFilter) return false;
-        if (searchQuery.trim()) {
-          const q = searchQuery.trim().toUpperCase();
-          if (!s.symbol.includes(q) && !s.name.toUpperCase().includes(q) && !s.pattern.toUpperCase().includes(q)) {
-            return false;
-          }
-        }
-        return true;
-      })
-      .toSorted((a, b) => {
-        if (sortBy === 'score') {
+      return rows.toSorted((a, b) => {
+        if (key === 'score') {
           return (
             compareNum(a.score, b.score) ||
             compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability) ||
             page1TextCollator.compare(a.symbol, b.symbol)
           );
         }
-        if (sortBy === 'symbol') return page1TextCollator.compare(a.symbol, b.symbol) * dir;
-        if (sortBy === 'pattern') {
+        if (key === 'symbol') return page1TextCollator.compare(a.symbol, b.symbol) * dir;
+        if (key === 'pattern') {
           return (
             page1TextCollator.compare(a.pattern || '', b.pattern || '') * dir ||
             compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability)
           );
         }
-        if (sortBy === 'ltp') return compareNum(a.ltp, b.ltp);
-        if (sortBy === 'changePct') return compareNum(a.changePct, b.changePct);
-        if (sortBy === 'volume') return compareNum(a.volumeToday, b.volumeToday);
-        if (sortBy === 'rvol') return compareNum(a.rvol, b.rvol);
-        if (sortBy === 'buyPct') return compareNum(a.buyPct, b.buyPct) || compareNum(a.buyVolume, b.buyVolume);
-        if (sortBy === 'buyVolume') return compareNum(a.buyVolume, b.buyVolume);
-        if (sortBy === 'atrPct') return compareNum(a.atrPct, b.atrPct);
-        if (sortBy === 'rsi14') return compareNum(a.rsi14, b.rsi14);
-        if (sortBy === 'ema21DiffPct') return compareNum(a.ema21DiffPct, b.ema21DiffPct);
-        if (sortBy === 'vwma10DiffPct') return compareNum(a.vwma10DiffPct, b.vwma10DiffPct);
-        if (sortBy === 'ema36DiffPct') return compareNum(a.ema36DiffPct, b.ema36DiffPct);
-        if (sortBy === 'orbHigh') return compareNum(a.orbHigh, b.orbHigh);
-        if (sortBy === 'entryPrice') return compareNum(a.analysis.entryPrice, b.analysis.entryPrice);
-        if (sortBy === 'stopLoss') return compareNum(a.analysis.stopLoss, b.analysis.stopLoss);
-        if (sortBy === 'target1') return compareNum(a.analysis.target1, b.analysis.target1);
-        if (sortBy === 'probability') return compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability);
+        if (key === 'ltp') return compareNum(a.ltp, b.ltp);
+        if (key === 'changePct') return compareNum(a.changePct, b.changePct);
+        if (key === 'volume') return compareNum(a.volumeToday, b.volumeToday);
+        if (key === 'rvol') return compareNum(a.rvol, b.rvol);
+        if (key === 'buyPct') return compareNum(a.buyPct, b.buyPct) || compareNum(a.buyVolume, b.buyVolume);
+        if (key === 'buyVolume') return compareNum(a.buyVolume, b.buyVolume);
+        if (key === 'atrPct') return compareNum(a.atrPct, b.atrPct);
+        if (key === 'rsi14') return compareNum(a.rsi14, b.rsi14);
+        if (key === 'ema21DiffPct') return compareNum(a.ema21DiffPct, b.ema21DiffPct);
+        if (key === 'vwma10DiffPct') return compareNum(a.vwma10DiffPct, b.vwma10DiffPct);
+        if (key === 'ema36DiffPct') return compareNum(a.ema36DiffPct, b.ema36DiffPct);
+        if (key === 'ema50DiffPct') return compareNum(a.ema50DiffPct, b.ema50DiffPct);
+        if (key === 'orbHigh') return compareNum(a.orbHigh, b.orbHigh);
+        if (key === 'pdBreakout') return compareNum(a.pdBreakoutRank, b.pdBreakoutRank) || compareNum(a.changePct, b.changePct);
+        if (key === 'entryPrice') return compareNum(a.analysis.entryPrice, b.analysis.entryPrice);
+        if (key === 'stopLoss') return compareNum(a.analysis.stopLoss, b.analysis.stopLoss);
+        if (key === 'target1') return compareNum(a.analysis.target1, b.analysis.target1);
+        if (key === 'probability') return compareNum(a.analysis.breakoutProbability, b.analysis.breakoutProbability);
         return page1TextCollator.compare(a.symbol, b.symbol) * dir;
       });
-  }, [evaluatedStocks, strictAllRules, capTierFilter, sectorFilter, searchQuery, sortBy, sortDir, page1TextCollator]);
+    },
+    [page1TextCollator]
+  );
+
+  // Filtered & Sorted Table Rows for Page 1 (supports all Page 1 columns in Asc/Desc order)
+  const filteredStocks = useMemo(() => {
+    const filtered = evaluatedStocks.filter((s) => {
+      if (strictAllRules && !s.isQualified) return false;
+      if (capTierFilter !== 'ALL' && s.capTier !== capTierFilter) return false;
+      if (sectorFilter !== 'ALL' && s.sector !== sectorFilter) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toUpperCase();
+        if (!s.symbol.includes(q) && !s.name.toUpperCase().includes(q) && !s.pattern.toUpperCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return sortSwingRows(filtered, sortBy, sortDir);
+  }, [evaluatedStocks, strictAllRules, capTierFilter, sectorFilter, searchQuery, sortBy, sortDir, sortSwingRows]);
+
+  // Filtered & Sorted Table Rows for Page 5 (All NSE Segments ₹100–₹2000 fulfilling Page 1 rules)
+  const allNseFiltered = useMemo(() => {
+    const filtered = allNseEvaluated.filter((s) => {
+      if (allNseRuleMode === 'strict' && !s.isQualified) return false;
+      if (allNseRuleMode === 'near' && s.score < 8) return false;
+      if (allNseSegmentFilter !== 'ALL' && s.capTier !== allNseSegmentFilter) return false;
+      if (allNseSectorFilter !== 'ALL' && s.sector !== allNseSectorFilter) return false;
+      if (allNsePdFilter === 'PDH' && !s.isPdhBreakout) return false;
+      if (allNsePdFilter === 'PDL' && !s.isPdlBreakdown) return false;
+      if (allNseSearch.trim()) {
+        const q = allNseSearch.trim().toUpperCase();
+        if (!s.symbol.includes(q) && !s.name.toUpperCase().includes(q) && !s.sector.toUpperCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return sortSwingRows(filtered, allNseSortBy, allNseSortDir);
+  }, [
+    allNseEvaluated,
+    allNseRuleMode,
+    allNseSegmentFilter,
+    allNseSectorFilter,
+    allNsePdFilter,
+    allNseSearch,
+    allNseSortBy,
+    allNseSortDir,
+    sortSwingRows
+  ]);
+
+  const allNseSummary = useMemo(() => {
+    const totalVol = allNseFiltered.reduce((acc, s) => acc + (s.volumeToday || 0), 0);
+    const totalBuy = allNseFiltered.reduce((acc, s) => acc + (s.buyVolume || 0), 0);
+    const totalSell = allNseFiltered.reduce((acc, s) => acc + (s.sellVolume || 0), 0);
+    const buyersPct = +((totalBuy / Math.max(1, totalBuy + totalSell)) * 100).toFixed(1);
+    const pdhCount = allNseFiltered.filter((s) => s.isPdhBreakout).length;
+    const segCounts = { 'Large Cap': 0, 'Mid Cap': 0, 'Small Cap': 0, 'Micro / SME': 0 };
+    allNseFiltered.forEach((s) => {
+      if (segCounts[s.capTier] !== undefined) segCounts[s.capTier] += 1;
+    });
+    return {
+      count: allNseFiltered.length,
+      totalVol,
+      buyersPct,
+      sellersPct: +(100 - buyersPct).toFixed(1),
+      pdhCount,
+      segCounts
+    };
+  }, [allNseFiltered]);
 
   const PAGE1_SORT_LABELS = useMemo(
     () => ({
@@ -1726,7 +2159,9 @@ export default function App() {
       ema21DiffPct: '21 EMA Spread %',
       vwma10DiffPct: '10D VWMA Spread %',
       ema36DiffPct: '36 EMA Spread %',
+      ema50DiffPct: '50 EMA Spread %',
       orbHigh: 'ORB High',
+      pdBreakout: 'PDH / PDL Breakout',
       pattern: 'Daily Chart Pattern',
       entryPrice: 'Swing Entry',
       stopLoss: 'Stop Loss',
@@ -1778,6 +2213,49 @@ export default function App() {
       `Sorted by ${PAGE1_SORT_LABELS[sortBy] || sortBy}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${filteredStocks.length} rows`
     );
   }, [sortBy, sortDir, filteredStocks.length, PAGE1_SORT_LABELS]);
+
+  const handleAllNseColumnSort = useCallback(
+    (colKey, ownedKeys = [colKey]) => {
+      const isText = colKey === 'symbol' || colKey === 'pattern';
+      const isCurrentlyActive = ownedKeys.includes(allNseSortBy);
+      const nextKey = isCurrentlyActive && allNseSortBy === colKey ? allNseSortBy : colKey;
+      const nextDir =
+        isCurrentlyActive && allNseSortBy === colKey
+          ? allNseSortDir === 'desc'
+            ? 'asc'
+            : 'desc'
+          : isText
+          ? 'asc'
+          : 'desc';
+      setAllNseSortBy(nextKey);
+      setAllNseSortDir(nextDir);
+      setAllNseSortAnnouncement(
+        `Sorted All-NSE screener by ${PAGE1_SORT_LABELS[nextKey] || nextKey}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${allNseFiltered.length} rows`
+      );
+    },
+    [allNseSortBy, allNseSortDir, allNseFiltered.length, PAGE1_SORT_LABELS]
+  );
+
+  const handleAllNseDropdownSort = useCallback(
+    (nextKey) => {
+      const isText = nextKey === 'symbol' || nextKey === 'pattern';
+      const nextDir = isText ? 'asc' : 'desc';
+      setAllNseSortBy(nextKey);
+      setAllNseSortDir(nextDir);
+      setAllNseSortAnnouncement(
+        `Sorted All-NSE screener by ${PAGE1_SORT_LABELS[nextKey] || nextKey}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${allNseFiltered.length} rows`
+      );
+    },
+    [allNseFiltered.length, PAGE1_SORT_LABELS]
+  );
+
+  const toggleAllNseSortDir = useCallback(() => {
+    const nextDir = allNseSortDir === 'desc' ? 'asc' : 'desc';
+    setAllNseSortDir(nextDir);
+    setAllNseSortAnnouncement(
+      `Sorted All-NSE screener by ${PAGE1_SORT_LABELS[allNseSortBy] || allNseSortBy}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${allNseFiltered.length} rows`
+    );
+  }, [allNseSortBy, allNseSortDir, allNseFiltered.length, PAGE1_SORT_LABELS]);
 
   // Cumulative Market-Wide Volume & Buy/Sell Order Totals till latest update time
   const cumulativeOrderFlow = useMemo(() => {
@@ -1832,10 +2310,13 @@ export default function App() {
     return list.toSorted((a, b) => b.avgChange - a.avgChange);
   }, [evaluatedStocks, sectorStockSortKey, sectorStockSortDir]);
 
-  // Active Selected Stock for Tab 2 Full Swing Report (simultaneously synced with main board)
+  // Active Selected Stock for Tab 2 Full Swing Report (works for Page 1 NSE 400 AND Page 5 All-NSE stocks!)
   const activeStock = useMemo(
-    () => evaluatedStocks.find((s) => s.symbol === selectedSymbol) || evaluatedStocks[0],
-    [evaluatedStocks, selectedSymbol]
+    () =>
+      evaluatedStocks.find((s) => s.symbol === selectedSymbol) ||
+      allNseEvaluated.find((s) => s.symbol === selectedSymbol) ||
+      evaluatedStocks[0],
+    [evaluatedStocks, allNseEvaluated, selectedSymbol]
   );
 
   // Page 4: Top 20 MTF Continuation Gainers (simultaneously refreshed with main board)
@@ -1965,11 +2446,11 @@ export default function App() {
     document.body.removeChild(link);
   };
 
-  // CSV Export (includes 21 EMA, 10D VWMA, 36 EMA, Total Volume, Buy/Sell Volume, % Buyers/Sellers)
-  const handleExportCsv = () => {
+  // CSV Export helper (includes 21 EMA, 10D VWMA, 36 EMA, 50 EMA, ORB, PDH/PDL Breakout, Volume & Order-Flow)
+  const exportScreenerCsv = (rowsToExport, filenamePrefix) => {
     const headers = [
       'Symbol',
-      'Cap Tier',
+      'Segment / Cap Tier',
       'Sector',
       'LTP',
       'Change %',
@@ -1984,8 +2465,12 @@ export default function App() {
       '21 EMA',
       '10D VWMA',
       '36 EMA',
+      '50 EMA',
       'Supertrend',
       'ORB High',
+      'PDH',
+      'PDL',
+      'PDH/PDL Status',
       'Score',
       'Pattern',
       'Support 1',
@@ -1999,10 +2484,10 @@ export default function App() {
       'Breakout Prob %',
       'TradingView Daily'
     ];
-    const rows = filteredStocks.map((s) => [
+    const rows = rowsToExport.map((s) => [
       s.symbol,
-      s.capTier,
-      s.sector,
+      `"${s.capTier}"`,
+      `"${s.sector}"`,
       s.ltp,
       s.changePct,
       s.volumeToday,
@@ -2016,8 +2501,12 @@ export default function App() {
       s.ema21,
       s.vwma10,
       s.ema36,
+      s.ema50,
       s.supertrend,
       s.orbHigh,
+      s.pdh,
+      s.pdl,
+      `"${s.pdBreakoutStatus}"`,
       `${s.score}/9`,
       `"${s.pattern}"`,
       s.analysis.support1,
@@ -2034,11 +2523,14 @@ export default function App() {
     const csv = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const link = document.createElement('a');
     link.href = encodeURI(csv);
-    link.download = `nse400_swing_screener_${istClock.replace(/:/g, '-') || 'daily'}.csv`;
+    link.download = `${filenamePrefix}_${istClock.replace(/:/g, '-') || 'daily'}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
+
+  const handleExportCsv = () => exportScreenerCsv(filteredStocks, 'nse400_swing_screener');
+  const handleExportAllNseCsv = () => exportScreenerCsv(allNseFiltered, 'all_nse_100_2000_screener');
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
@@ -2299,10 +2791,31 @@ export default function App() {
                 {mtfSummary.count}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('all_nse')}
+              className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                activeTab === 'all_nse'
+                  ? 'bg-fuchsia-500 text-slate-950 font-bold shadow-md shadow-fuchsia-500/25'
+                  : 'bg-slate-900 text-slate-300 hover:text-white border border-fuchsia-500/40'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>
+                5. All-NSE ₹{minPrice}–₹{maxPrice}
+              </span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                  activeTab === 'all_nse' ? 'bg-slate-950/20 text-slate-950' : 'bg-fuchsia-500/20 text-fuchsia-300'
+                }`}
+              >
+                {allNseScanning && allNseEvaluated.length === 0 ? '...' : `${allNseStrictCount} (9/9)`}
+              </span>
+            </button>
           </nav>
 
-          <div className="hidden xl:flex items-center gap-2 text-[11px] text-slate-400">
-            <span>21 EMA • 10D VWMA • 36 EMA • ST</span>
+          <div className="hidden 2xl:flex items-center gap-2 text-[11px] text-slate-400">
+            <span>21E • 10V • 36E • 50E • ST</span>
             <span>•</span>
             <span>Vol &gt; {minVolumeM}M</span>
             <span>•</span>
@@ -2497,7 +3010,7 @@ export default function App() {
 
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
                   <div className="text-[10px] text-slate-400 uppercase font-semibold">5. Trend Stack</div>
-                  <div className="mt-1.5 text-[11px] font-bold text-cyan-300">21E • 10V • 36E</div>
+                  <div className="mt-1.5 text-[11px] font-bold text-cyan-300">21E • 10V • 36E • 50E</div>
                 </div>
 
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
@@ -2619,7 +3132,9 @@ export default function App() {
                     <option value="ema21DiffPct">21 EMA Spread %</option>
                     <option value="vwma10DiffPct">10D VWMA Spread %</option>
                     <option value="ema36DiffPct">36 EMA Spread %</option>
+                    <option value="ema50DiffPct">50 EMA Spread %</option>
                     <option value="orbHigh">ORB High</option>
+                    <option value="pdBreakout">PDH / PDL Breakout</option>
                     <option value="entryPrice">Swing Entry</option>
                     <option value="stopLoss">Stop Loss</option>
                     <option value="target1">Target 1</option>
@@ -2662,7 +3177,7 @@ export default function App() {
                 aria-labelledby="page1-screener-caption"
                 tabIndex={0}
               >
-                <table className="w-full min-w-[1160px] text-left border-collapse">
+                <table className="w-full min-w-[1220px] text-left border-collapse">
                   <caption id="page1-screener-caption" className="sr-only">
                     NSE 400 Swing Screener Results
                   </caption>
@@ -2675,8 +3190,8 @@ export default function App() {
                         { label: 'Buy / Sell Vol & % Orders', sortKey: 'buyPct', ownedKeys: ['buyPct', 'buyVolume'], align: 'right' },
                         { label: 'ATR %', sortKey: 'atrPct', ownedKeys: ['atrPct'], align: 'right' },
                         { label: 'RSI (14)', sortKey: 'rsi14', ownedKeys: ['rsi14'], align: 'right' },
-                        { label: '21E / 10D VWMA / 36E / ST', sortKey: 'ema21DiffPct', ownedKeys: ['ema21DiffPct', 'vwma10DiffPct', 'ema36DiffPct'], align: 'right' },
-                        { label: 'ORB High', sortKey: 'orbHigh', ownedKeys: ['orbHigh'], align: 'right' },
+                        { label: '21E / 10D VWMA / 36E / 50E / ST', sortKey: 'ema21DiffPct', ownedKeys: ['ema21DiffPct', 'vwma10DiffPct', 'ema36DiffPct', 'ema50DiffPct'], align: 'right' },
+                        { label: 'ORB / PDH / PDL', sortKey: 'pdBreakout', ownedKeys: ['orbHigh', 'pdBreakout'], align: 'right' },
                         { label: 'Daily Chart Pattern', sortKey: 'pattern', ownedKeys: ['pattern'], align: 'left' },
                         { label: 'Swing Entry', sortKey: 'entryPrice', ownedKeys: ['entryPrice'], align: 'right', colorClass: 'text-sky-400' },
                         { label: 'Stop Loss', sortKey: 'stopLoss', ownedKeys: ['stopLoss'], align: 'right', colorClass: 'text-rose-400' },
@@ -2839,7 +3354,7 @@ export default function App() {
                             </span>
                           </td>
 
-                          {/* Stacked 21 EMA, 10D VWMA, 36 EMA, and Supertrend */}
+                          {/* Stacked 21 EMA, 10D VWMA, 36 EMA, 50 EMA, and Supertrend */}
                           <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap space-y-0.5">
                             <div className={`text-[11px] font-semibold ${stock.ltp > stock.ema21 ? 'text-sky-300' : 'text-rose-300'}`}>
                               21E: ₹{formatINR(stock.ema21)} ({stock.ema21DiffPct >= 0 ? '+' : ''}
@@ -2853,17 +3368,38 @@ export default function App() {
                               36E: ₹{formatINR(stock.ema36)} ({stock.ema36DiffPct >= 0 ? '+' : ''}
                               {stock.ema36DiffPct}%)
                             </div>
+                            <div className={`text-[11px] font-semibold ${stock.ltp > stock.ema50 ? 'text-violet-300' : 'text-rose-400/90'}`}>
+                              50E: ₹{formatINR(stock.ema50)} ({stock.ema50DiffPct >= 0 ? '+' : ''}
+                              {stock.ema50DiffPct}%)
+                            </div>
                             <div className={`text-[10px] ${stock.rules.r6_supertrend ? 'text-teal-300' : 'text-rose-400/80'}`}>
                               ST: ₹{formatINR(stock.supertrend)}
                             </div>
                           </td>
 
-                          <td className="py-3 px-3 text-right font-mono">
-                            <div className={stock.ltp > stock.orbHigh ? 'text-amber-300 font-bold' : 'text-slate-400'}>
-                              ₹{formatINR(stock.orbHigh)}
+                          {/* ORB Breakout + PDH / PDL Breakout */}
+                          <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap space-y-0.5">
+                            <div className={stock.ltp > stock.orbHigh ? 'text-amber-300 font-bold text-[11px]' : 'text-slate-400 text-[11px]'}>
+                              ORB: ₹{formatINR(stock.orbHigh)}
                             </div>
                             <div className={`text-[10px] font-sans font-semibold ${stock.ltp > stock.orbHigh ? 'text-emerald-400' : 'text-slate-500'}`}>
                               {stock.ltp > stock.orbHigh ? 'ORB Breakout' : 'Below ORB'}
+                            </div>
+                            <div className="pt-0.5 border-t border-slate-800/80 text-[10px] text-slate-400">
+                              PDH: ₹{formatINR(stock.pdh)} / PDL: ₹{formatINR(stock.pdl)}
+                            </div>
+                            <div>
+                              <span
+                                className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-sans font-bold border ${
+                                  stock.isPdhBreakout
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                                    : stock.isPdlBreakdown
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                    : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                                }`}
+                              >
+                                {stock.pdBreakoutStatus}
+                              </span>
                             </div>
                           </td>
 
@@ -2944,6 +3480,11 @@ export default function App() {
                   onChange={(e) => setSelectedSymbol(e.target.value)}
                   className="px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-emerald-500"
                 >
+                  {!evaluatedStocks.some((s) => s.symbol === activeStock.symbol) && (
+                    <option value={activeStock.symbol}>
+                      {activeStock.symbol} — {activeStock.name} ({activeStock.score}/9 Rules • All-NSE)
+                    </option>
+                  )}
                   {evaluatedStocks.map((s) => (
                     <option key={s.symbol} value={s.symbol}>
                       {s.symbol} — {s.name} ({s.score}/9 Rules)
@@ -3049,13 +3590,17 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <div>
                     <h3 className="text-sm font-bold text-white">
-                      {activeStock.symbol} Daily Price Structure, 21 EMA, 10D VWMA &amp; 36 EMA
+                      {activeStock.symbol} Daily Price Structure, 21 EMA, 10D VWMA, 36 EMA &amp; 50 EMA
                     </h3>
                     <p className="text-xs text-slate-400">
                       Pattern: <strong className="text-indigo-300">{activeStock.pattern}</strong> • 21E:{' '}
                       <strong className="text-sky-300">₹{formatINR(activeStock.ema21)}</strong> • 10D VWMA:{' '}
                       <strong className="text-amber-300">₹{formatINR(activeStock.vwma10)}</strong> • 36E:{' '}
-                      <strong className="text-emerald-300">₹{formatINR(activeStock.ema36)}</strong>
+                      <strong className="text-emerald-300">₹{formatINR(activeStock.ema36)}</strong> • 50E:{' '}
+                      <strong className="text-violet-300">₹{formatINR(activeStock.ema50)}</strong> • PDH/PDL:{' '}
+                      <strong className={activeStock.isPdhBreakout ? 'text-emerald-300' : activeStock.isPdlBreakdown ? 'text-rose-300' : 'text-slate-200'}>
+                        ₹{formatINR(activeStock.pdh)} / ₹{formatINR(activeStock.pdl)} ({activeStock.pdBreakoutStatus})
+                      </strong>
                     </p>
                   </div>
                 </div>
@@ -3113,6 +3658,15 @@ export default function App() {
                         strokeWidth={1.8}
                         strokeDasharray="3 3"
                         name="36 EMA"
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="ema50"
+                        stroke="#c084fc"
+                        dot={false}
+                        strokeWidth={1.8}
+                        strokeDasharray="5 3"
+                        name="50 EMA"
                       />
                     </ComposedChart>
                   </ResponsiveContainer>
@@ -3867,6 +4421,541 @@ export default function App() {
                           </tr>
                         );
                       })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================
+            TAB 5: ALL-NSE SEGMENT SCREENER (₹100–₹2000 FULFILLING ALL PAGE 1 RULES)
+           ======================================================================== */}
+        {activeTab === 'all_nse' && (
+          <div className="space-y-5">
+            {/* Header, Parameter Strip & KPI Summary */}
+            <div className="bg-slate-900 border border-fuchsia-500/35 rounded-xl p-4 space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-bold text-white flex items-center gap-2">
+                      <Globe className="w-4 h-4 text-fuchsia-400" />
+                      All-NSE Segment Screener (₹{minPrice}–₹{maxPrice} • All 9 Page 1 Parameters)
+                    </h2>
+                    <span className="px-2 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40 text-[10px] font-bold uppercase tracking-wider">
+                      Any NSE Segment • Large / Mid / Small / Micro Cap
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Scans the entire NSE equity market live (beyond Nifty 400) for stocks priced ₹{minPrice}–₹{maxPrice} that fulfill all 9 Page 1 swing criteria simultaneously — refreshed automatically on open, timer, and Force Update.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs">
+                    {[
+                      { id: 'strict', label: `Strict 9/9 (${allNseStrictCount})` },
+                      { id: 'near', label: `8/9+ (${allNseNearCount})` },
+                      { id: 'all', label: `All Scanned (${allNseEvaluated.length})` }
+                    ].map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setAllNseRuleMode(mode.id)}
+                        className={`px-2.5 py-1 rounded-md font-bold transition-colors ${
+                          allNseRuleMode === mode.id
+                            ? 'bg-fuchsia-500 text-slate-950'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleExportAllNseCsv}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
+                  >
+                    <Download className="w-3.5 h-3.5 text-fuchsia-400" />
+                    <span>Export All-NSE CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Active Synchronized Page 1 Criteria Banner */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-slate-300">
+                <span className="font-sans font-bold text-fuchsia-300 uppercase tracking-wider mr-1">
+                  Active Page 1 Rules:
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">₹{minPrice}–₹{maxPrice}</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">Vol &gt; {minVolumeM}M</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">ATR {minAtrPct}–{maxAtrPct}%</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">RSI {minRsi}–{maxRsi}</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">LTP &gt; 36 EMA</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">LTP &gt; Daily ST</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">RVOL &gt; {minRvol}x</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">Rise +{minChangePct}% to +{maxChangePct}%</span>
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
+                  {requireOrbBreakout ? 'LTP > ORB High' : 'ORB Optional'}
+                </span>
+              </div>
+
+              {/* 4 KPI Summary Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="p-3 rounded-lg bg-fuchsia-950/20 border border-fuchsia-500/35">
+                  <div className="text-[10px] uppercase tracking-wider text-fuchsia-300 font-semibold">
+                    Matching Stocks ({allNseRuleMode === 'strict' ? 'Strict 9/9' : allNseRuleMode === 'near' ? '8/9+' : 'All Scanned'})
+                  </div>
+                  <div className="text-2xl font-extrabold font-mono text-white mt-1">
+                    {allNseSummary.count}
+                  </div>
+                  <div className="text-[11px] text-slate-300 mt-0.5 font-mono">
+                    L:{allNseSummary.segCounts['Large Cap']} • M:{allNseSummary.segCounts['Mid Cap']} • S:{allNseSummary.segCounts['Small Cap']} • µ:{allNseSummary.segCounts['Micro / SME']}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    All-NSE Pool Scanned
+                  </div>
+                  <div className="text-2xl font-extrabold font-mono text-sky-300 mt-1">
+                    {allNseTotalScanned || allNseEvaluated.length}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    NSE equities ₹{minPrice}–₹{maxPrice} &amp; Vol &gt; {minVolumeM}M
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-500/30">
+                  <div className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">
+                    PDH Breakouts &amp; Buy Flow
+                  </div>
+                  <div className="text-xl font-extrabold font-mono text-emerald-300 mt-1">
+                    {allNseSummary.pdhCount} PDH BO • {allNseSummary.buyersPct}% Buy
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Total Vol: {formatShares(allNseSummary.totalVol)} • {allNseSummary.sellersPct}% Sell
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    All-NSE Live Scan Timestamp
+                  </div>
+                  <div className="text-xs font-bold font-mono text-white mt-1.5 leading-snug">
+                    {allNseStamp || liveOverlayStamp || `${feedInfo.lastUpdated || istClock} IST`}
+                  </div>
+                  <div className="text-[10px] text-emerald-400 mt-1">
+                    {allNseScanning ? 'Scanning all NSE segments...' : `Synced #${syncCount} • Live NSE Scanner`}
+                  </div>
+                </div>
+              </div>
+
+              {/* Filters & Full Sorter Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={allNseSearch}
+                      onChange={(e) => setAllNseSearch(e.target.value)}
+                      placeholder="Search any NSE symbol..."
+                      className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-fuchsia-500 w-48"
+                    />
+                  </div>
+
+                  <select
+                    value={allNseSegmentFilter}
+                    onChange={(e) => setAllNseSegmentFilter(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value="ALL">All NSE Segments</option>
+                    <option value="Large Cap">Large Cap (&ge;₹20,000 Cr)</option>
+                    <option value="Mid Cap">Mid Cap (₹5,000–20,000 Cr)</option>
+                    <option value="Small Cap">Small Cap (₹1,000–5,000 Cr)</option>
+                    <option value="Micro / SME">Micro / SME (&lt;₹1,000 Cr)</option>
+                  </select>
+
+                  <select
+                    value={allNseSectorFilter}
+                    onChange={(e) => setAllNseSectorFilter(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value="ALL">All Sectors</option>
+                    {allNseUniqueSectors.map((sec) => (
+                      <option key={sec} value={sec}>
+                        {sec}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={allNsePdFilter}
+                    onChange={(e) => setAllNsePdFilter(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value="ALL">All PDH / PDL States</option>
+                    <option value="PDH">PDH Breakout Only</option>
+                    <option value="PDL">PDL Breakdown Only</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label htmlFor="page5-sort-select" className="text-slate-400 font-medium">
+                    Sort By:
+                  </label>
+                  <select
+                    id="page5-sort-select"
+                    value={allNseSortBy}
+                    onChange={(e) => handleAllNseDropdownSort(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-semibold text-slate-200 focus:outline-none focus:border-fuchsia-500"
+                  >
+                    <option value="score">Rule Match Score &amp; Prob %</option>
+                    <option value="changePct">Price Change %</option>
+                    <option value="ltp">Stock Price (LTP)</option>
+                    <option value="probability">Breakout Probability %</option>
+                    <option value="buyPct">Buyers % Orders</option>
+                    <option value="buyVolume">Cumulative Buy Volume</option>
+                    <option value="volume">Total Volume (Shares)</option>
+                    <option value="rvol">Relative Volume (RVOL)</option>
+                    <option value="atrPct">ATR % Volatility</option>
+                    <option value="rsi14">RSI (14)</option>
+                    <option value="ema21DiffPct">21 EMA Spread %</option>
+                    <option value="vwma10DiffPct">10D VWMA Spread %</option>
+                    <option value="ema36DiffPct">36 EMA Spread %</option>
+                    <option value="ema50DiffPct">50 EMA Spread %</option>
+                    <option value="orbHigh">ORB High</option>
+                    <option value="pdBreakout">PDH / PDL Breakout</option>
+                    <option value="entryPrice">Swing Entry</option>
+                    <option value="stopLoss">Stop Loss</option>
+                    <option value="target1">Target 1</option>
+                    <option value="pattern">Daily Chart Pattern</option>
+                    <option value="symbol">Stock Symbol (A–Z)</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={toggleAllNseSortDir}
+                    title="Toggle ascending / descending sort order"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-500/40 text-fuchsia-300 font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fuchsia-400"
+                  >
+                    {allNseSortDir === 'desc' ? (
+                      <>
+                        <TrendingDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Desc (High → Low)</span>
+                      </>
+                    ) : (
+                      <>
+                        <TrendingUp className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Asc (Low → High)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div role="status" className="sr-only">
+              {allNseSortAnnouncement}
+            </div>
+
+            {/* ALL-NSE SEGMENT RESULTS TABLE */}
+            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+              <div
+                className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-fuchsia-400"
+                role="region"
+                aria-labelledby="page5-allnse-caption"
+                tabIndex={0}
+              >
+                <table className="w-full min-w-[1220px] text-left border-collapse">
+                  <caption id="page5-allnse-caption" className="sr-only">
+                    All-NSE Segment ₹100 to ₹2000 Screener Results Fulfilling Page 1 Parameters
+                  </caption>
+                  <thead>
+                    <tr className="bg-slate-950 border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+                      {[
+                        { label: 'Stock / NSE Segment', sortKey: 'symbol', ownedKeys: ['symbol', 'score'], align: 'left' },
+                        { label: 'LTP / Chg %', sortKey: 'changePct', ownedKeys: ['changePct', 'ltp'], align: 'right' },
+                        { label: 'Total Volume / RVOL', sortKey: 'volume', ownedKeys: ['volume', 'rvol'], align: 'right' },
+                        { label: 'Buy / Sell Vol & % Orders', sortKey: 'buyPct', ownedKeys: ['buyPct', 'buyVolume'], align: 'right' },
+                        { label: 'ATR %', sortKey: 'atrPct', ownedKeys: ['atrPct'], align: 'right' },
+                        { label: 'RSI (14)', sortKey: 'rsi14', ownedKeys: ['rsi14'], align: 'right' },
+                        { label: '21E / 10D VWMA / 36E / 50E / ST', sortKey: 'ema21DiffPct', ownedKeys: ['ema21DiffPct', 'vwma10DiffPct', 'ema36DiffPct', 'ema50DiffPct'], align: 'right' },
+                        { label: 'ORB / PDH / PDL', sortKey: 'pdBreakout', ownedKeys: ['orbHigh', 'pdBreakout'], align: 'right' },
+                        { label: 'Daily Chart Pattern', sortKey: 'pattern', ownedKeys: ['pattern'], align: 'left' },
+                        { label: 'Swing Entry', sortKey: 'entryPrice', ownedKeys: ['entryPrice'], align: 'right', colorClass: 'text-sky-400' },
+                        { label: 'Stop Loss', sortKey: 'stopLoss', ownedKeys: ['stopLoss'], align: 'right', colorClass: 'text-rose-400' },
+                        { label: 'Targets (T1 / T2)', sortKey: 'target1', ownedKeys: ['target1'], align: 'right', colorClass: 'text-emerald-400' },
+                        { label: 'Breakout Prob', sortKey: 'probability', ownedKeys: ['probability'], align: 'center' }
+                      ].map((col) => {
+                        const isActive = col.ownedKeys.includes(allNseSortBy);
+                        const justifyClass =
+                          col.align === 'right'
+                            ? 'justify-end text-right'
+                            : col.align === 'center'
+                            ? 'justify-center text-center'
+                            : 'justify-start text-left';
+                        return (
+                          <th
+                            key={col.sortKey}
+                            scope="col"
+                            aria-sort={isActive ? (allNseSortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+                            className={`p-0 align-middle transition-colors ${
+                              isActive ? 'bg-fuchsia-500/10' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              aria-description="Sortable"
+                              onClick={() => handleAllNseColumnSort(col.sortKey, col.ownedKeys)}
+                              className={`w-full min-h-[40px] py-3 px-3 inline-flex items-center gap-1 uppercase tracking-wider font-semibold cursor-pointer hover:bg-slate-900/90 hover:text-white transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fuchsia-400 ${justifyClass} ${
+                                isActive ? 'text-fuchsia-300' : col.colorClass || 'text-slate-400'
+                              }`}
+                            >
+                              <span>{col.label}</span>
+                              {isActive ? (
+                                allNseSortDir === 'asc' ? (
+                                  <ArrowUp className="w-3.5 h-3.5 shrink-0 text-fuchsia-400" aria-hidden="true" />
+                                ) : (
+                                  <ArrowDown className="w-3.5 h-3.5 shrink-0 text-fuchsia-400" aria-hidden="true" />
+                                )
+                              ) : (
+                                <ArrowUpDown className="w-3 h-3 shrink-0 opacity-40" aria-hidden="true" />
+                              )}
+                            </button>
+                          </th>
+                        );
+                      })}
+                      <th scope="col" className="py-3 px-3 text-center whitespace-nowrap">
+                        Report &amp; TV Chart
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 text-xs">
+                    {allNseScanning && allNseEvaluated.length === 0 ? (
+                      <tr>
+                        <td colSpan={14} className="py-10 text-center text-slate-400">
+                          Scanning all NSE equity segments (₹{minPrice}–₹{maxPrice}) live...
+                        </td>
+                      </tr>
+                    ) : allNseFiltered.length === 0 ? (
+                      <tr>
+                        <td colSpan={14} className="py-10 text-center text-slate-400">
+                          No All-NSE stocks match the current filter selection.{' '}
+                          {allNseRuleMode === 'strict' && (
+                            <button
+                              type="button"
+                              onClick={() => setAllNseRuleMode('near')}
+                              className="text-fuchsia-400 underline font-semibold"
+                            >
+                              View 8/9+ Near-Matches ({allNseNearCount})
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ) : (
+                      allNseFiltered.map((stock) => (
+                        <tr
+                          key={stock.symbol}
+                          onClick={() => {
+                            setSelectedSymbol(stock.symbol);
+                            setActiveTab('analyzer');
+                          }}
+                          className={`cursor-pointer transition-colors hover:bg-slate-800/60 ${
+                            stock.isQualified ? 'bg-fuchsia-950/15' : ''
+                          }`}
+                        >
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-white text-sm">{stock.symbol}</span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                                  stock.isQualified
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : stock.score >= 8
+                                    ? 'bg-fuchsia-500/30 text-fuchsia-200'
+                                    : 'bg-slate-800 text-slate-300'
+                                }`}
+                              >
+                                {stock.score}/9
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              <span className="text-fuchsia-300/90 font-semibold">{stock.capTier}</span> • {stock.sector}
+                              {stock.marketCapCr > 0 ? ` • ₹${stock.marketCapCr.toLocaleString('en-IN')} Cr` : ''}
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono">
+                            <div className="font-bold text-white">₹{formatINR(stock.ltp)}</div>
+                            <div
+                              className={`text-[11px] font-semibold ${
+                                stock.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {stock.changePct >= 0 ? '+' : ''}
+                              {stock.changePct}%
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                            <div className={stock.rules.r2_volume ? 'text-emerald-300 font-bold' : 'text-slate-200 font-semibold'}>
+                              {formatShares(stock.volumeToday)}
+                            </div>
+                            <div className={`text-[11px] ${stock.rules.r7_rvol ? 'text-purple-300 font-semibold' : 'text-slate-500'}`}>
+                              RVOL {stock.rvol}x ({Math.round(stock.rvol * 100)}%)
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1.5 text-[11px]">
+                              <span className="text-emerald-400 font-semibold">B: {formatShares(stock.buyVolume)}</span>
+                              <span className="text-slate-600">|</span>
+                              <span className="text-rose-400 font-semibold">S: {formatShares(stock.sellVolume)}</span>
+                            </div>
+                            <div className="w-32 ml-auto h-1.5 rounded-full bg-rose-500/40 overflow-hidden my-1">
+                              <div
+                                className="h-full bg-emerald-400"
+                                style={{ width: `${stock.buyPct}%` }}
+                              />
+                            </div>
+                            <div className="text-[10px] font-bold">
+                              <span className="text-emerald-300">{stock.buyPct}% Buy</span>
+                              <span className="text-slate-500"> / </span>
+                              <span className="text-rose-300">{stock.sellPct}% Sell</span>
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono">
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold ${
+                                stock.rules.r3_atr
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {stock.atrPct}%
+                            </span>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono">
+                            <span
+                              className={`px-2 py-0.5 rounded font-bold ${
+                                stock.rules.r4_rsi
+                                  ? 'bg-sky-500/15 text-sky-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {stock.rsi14}
+                            </span>
+                          </td>
+
+                          {/* Stacked 21 EMA, 10D VWMA, 36 EMA, 50 EMA, and Supertrend */}
+                          <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap space-y-0.5">
+                            <div className={`text-[11px] font-semibold ${stock.ltp > stock.ema21 ? 'text-sky-300' : 'text-rose-300'}`}>
+                              21E: ₹{formatINR(stock.ema21)} ({stock.ema21DiffPct >= 0 ? '+' : ''}
+                              {stock.ema21DiffPct}%)
+                            </div>
+                            <div className={`text-[11px] font-semibold ${stock.ltp > stock.vwma10 ? 'text-amber-300' : 'text-rose-300/90'}`}>
+                              10V: ₹{formatINR(stock.vwma10)} ({stock.vwma10DiffPct >= 0 ? '+' : ''}
+                              {stock.vwma10DiffPct}%)
+                            </div>
+                            <div className={`text-[11px] ${stock.rules.r5_ema36 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              36E: ₹{formatINR(stock.ema36)} ({stock.ema36DiffPct >= 0 ? '+' : ''}
+                              {stock.ema36DiffPct}%)
+                            </div>
+                            <div className={`text-[11px] font-semibold ${stock.ltp > stock.ema50 ? 'text-violet-300' : 'text-rose-400/90'}`}>
+                              50E: ₹{formatINR(stock.ema50)} ({stock.ema50DiffPct >= 0 ? '+' : ''}
+                              {stock.ema50DiffPct}%)
+                            </div>
+                            <div className={`text-[10px] ${stock.rules.r6_supertrend ? 'text-teal-300' : 'text-rose-400/80'}`}>
+                              ST: ₹{formatINR(stock.supertrend)}
+                            </div>
+                          </td>
+
+                          {/* ORB Breakout + PDH / PDL Breakout */}
+                          <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap space-y-0.5">
+                            <div className={stock.ltp > stock.orbHigh ? 'text-amber-300 font-bold text-[11px]' : 'text-slate-400 text-[11px]'}>
+                              ORB: ₹{formatINR(stock.orbHigh)}
+                            </div>
+                            <div className={`text-[10px] font-sans font-semibold ${stock.ltp > stock.orbHigh ? 'text-emerald-400' : 'text-slate-500'}`}>
+                              {stock.ltp > stock.orbHigh ? 'ORB Breakout' : 'Below ORB'}
+                            </div>
+                            <div className="pt-0.5 border-t border-slate-800/80 text-[10px] text-slate-400">
+                              PDH: ₹{formatINR(stock.pdh)} / PDL: ₹{formatINR(stock.pdl)}
+                            </div>
+                            <div>
+                              <span
+                                className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-sans font-bold border ${
+                                  stock.isPdhBreakout
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                                    : stock.isPdlBreakdown
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                    : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                                }`}
+                              >
+                                {stock.pdBreakoutStatus}
+                              </span>
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-slate-200 text-[11px]">{stock.pattern}</div>
+                            <div className="text-[10px] text-slate-400">{stock.analysis.timeHorizon}</div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono font-bold text-sky-300">
+                            ₹{formatINR(stock.analysis.entryPrice)}
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono">
+                            <div className="font-bold text-rose-400">₹{formatINR(stock.analysis.stopLoss)}</div>
+                            <div className="text-[10px] text-rose-300/70">-{stock.analysis.riskPct}%</div>
+                          </td>
+
+                          <td className="py-3 px-3 text-right font-mono">
+                            <div className="font-bold text-emerald-400">T1: ₹{formatINR(stock.analysis.target1)}</div>
+                            <div className="text-[10px] text-emerald-300/80">
+                              T2: ₹{formatINR(stock.analysis.target2)}
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-3 text-center">
+                            <span className="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono font-bold text-xs">
+                              {stock.analysis.breakoutProbability}%
+                            </span>
+                          </td>
+
+                          <td className="py-3 px-3 text-center" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSymbol(stock.symbol);
+                                  setActiveTab('analyzer');
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition-colors"
+                              >
+                                Report
+                              </button>
+                              <a
+                                href={stock.tvDailyUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Open ${stock.symbol} Daily Chart on TradingView`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold transition-colors"
+                              >
+                                <span>TV</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
                     )}
                   </tbody>
                 </table>
